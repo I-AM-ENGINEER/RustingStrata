@@ -85,6 +85,7 @@ pub struct Gpu {
     att_q: std::cell::RefCell<Option<Buf>>,
     att_s: std::cell::RefCell<Option<Buf>>,
     att_inv: std::cell::RefCell<Option<Buf>>,
+    att_acc: std::cell::RefCell<Option<Buf>>,
     blas_w: std::cell::RefCell<Option<Buf>>,
     blas_x: std::cell::RefCell<Option<Buf>>,
     blas_y: std::cell::RefCell<Option<Buf>>,
@@ -318,7 +319,7 @@ impl Gpu {
         let idx = self.moe_idx(&items)?;
         let (wp, m0p, cntp) = (idx, idx + (8 * n) as u64, idx + (16 * n) as u64);
         let w_items = (BLAS_W_BYTES / (rows * cols * 2)).max(1);
-        let b_max = MOE_BATCH.min(n).min(w_items);
+        let b_max = (*MOE_BATCH).min(n).min(w_items);
         let row_cap = (MOE_C_BYTES / (rows * 2)).max(64);
         let round = |i: usize| {
             let p = items[i].3;
@@ -341,15 +342,32 @@ impl Gpu {
         while i < n {
             let (b, p) = round(i);
             let (m0, cnt) = (m0p + (8 * i) as u64, cntp + (8 * i) as u64);
+            let prof = *MOE_PROF && MOE_CALL_CUR.load(std::sync::atomic::Ordering::Relaxed) < 3;
             let one = |g: &Gpu| -> anyhow::Result<()> {
+                let t0 = std::time::Instant::now();
+                if prof { g.sync()?; }
                 launch!(g, &kname("dequant_hg", ty), cfg(((b * rows) as u32, 1), 256, 0),
                         wp + (8 * i) as u64, w_buf, rows as i32, cols as i32, 1.0f32);
                 launch!(g, "x_gather_hg", cfg(((b * p * cols / 4).div_ceil(256) as u32, 1), 256, 0),
                         x, x_stride as i32, xrow, m0, cnt, p as i32, cols as i32, (b * p * cols) as i32, xp);
+                if prof { g.sync()?; }
+                let t1 = std::time::Instant::now();
                 blas.gemm_batched_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, p, cols, w_buf, cols, (rows * cols) as i64,
                                           xp, cols, (p * cols) as i64, c, rows, (p * rows) as i64, b)?;
+                if prof { g.sync()?; }
+                let t2 = std::time::Instant::now();
                 launch!(g, "blas_scatter", cfg(((b * p * rows / 4).div_ceil(256) as u32, 1), 256, 0),
                         c, m0, cnt, p as i32, rows as i32, y, y_stride as i32, act, (b * p * rows) as i32);
+                if prof {
+                    g.sync()?;
+                    let t3 = std::time::Instant::now();
+                    if let Ok(mut m) = MOE_PROF_SEC.lock() {
+                        m[0] += t1.duration_since(t0).as_secs_f64() * 1e3;
+                        m[1] += t2.duration_since(t1).as_secs_f64() * 1e3;
+                        m[2] += t3.duration_since(t2).as_secs_f64() * 1e3;
+                        m[3] += 1.0;
+                    }
+                }
                 Ok(())
             };
             if let Err(e) = one(self) {
@@ -387,6 +405,50 @@ impl Gpu {
         Ok(())
     }
 
+    /// Tiled attention: the whole chunk is one query block and the keys walk past in tiles, so the score block is
+    /// bounded by the tile instead of by the prefix, and the heads of a KV head go through one GEMM (8 heads, one
+    /// `n`). The running max and sum make it the same softmax as `attn_prefill_blas`, tile by tile.
+    fn attn_prefill_fa(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
+                       scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, n) = (pos + t, nkv * hd);
+        let nhg = nh / nkv;
+        let kv_bytes = rows * n * 2;
+        let k16 = self.blas_buf(&self.att_kv, 2 * kv_bytes)?;
+        let v16 = k16 + kv_bytes as u64;
+        launch!(self, "kv_to_h", cfg(((rows * n / 8).div_ceil(256) as u32, 1), 256, 0),
+                kc, vc, k16, v16, rows as i32, n as i32, hd as i32);
+        let q16 = self.blas_buf(&self.att_q, t * nh * hd * 2)?;
+        launch!(self, "q_to_hg", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
+                q, q16, t as i32, nh as i32, nhg as i32, hd as i32, scale);
+        let ncol = t * nhg;
+        let kb = (*ATT_FA_KB).clamp(256, rows.max(256));
+        let s = self.blas_buf(&self.att_s, kb * ncol * 2)?;
+        let acc = self.blas_buf(&self.att_acc, t * nh * hd * 4)?;
+        let inv = self.blas_buf(&self.att_inv, t * nh * 8)?;
+        let srun = inv + (t * nh * 4) as u64;
+        for g in 0..nkv {
+            let mut k0 = 0;
+            while k0 < rows && k0 < pos + t {
+                let kt = kb.min(rows - k0);
+                let ago = ((g * t * nhg) * hd * 4) as u64;
+                let aro = ((g * t * nhg) * 4) as u64;
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, kt, ncol, hd, 1.0,
+                                     k16 + ((k0 * n + g * hd) * 2) as u64, n,
+                                     q16 + ((g * t * nhg) * hd * 2) as u64, hd, 0.0, s, kt)?;
+                launch!(self, "att_tile_softmax", cfg((ncol as u32, 1), 256, 0),
+                        s, acc + ago, inv + aro, srun + aro, kt as i32, ncol as i32, k0 as i32, pos as i32,
+                        nhg as i32, hd as i32, qm, mw as i32);
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_N, ffi::BLAS_OP_N, hd, ncol, kt, 1.0,
+                                     v16 + ((k0 * n + g * hd) * 2) as u64, n, s, kt, 1.0, acc + ago, hd)?;
+                k0 += kt;
+            }
+        }
+        launch!(self, "att_out", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
+                out, acc, srun, qg, t as i32, nh as i32, nhg as i32, hd as i32);
+        Ok(())
+    }
+
     fn attn_prefill_blas(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
                          scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
         let blas = self.blas.as_ref().unwrap();
@@ -398,7 +460,7 @@ impl Gpu {
                 kc, vc, k16, v16, rows as i32, n as i32, hd as i32);
         let q16 = self.blas_buf(&self.att_q, t * nh * hd * 2)?;
         launch!(self, "q_to_h", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0), q, q16, (t * nh * hd) as i32, scale);
-        let qb = (ATT_S_BYTES / (nh * ((pos + t + 7) & !7) * 2)).clamp(1, ATT_QB).min(t).max(1);
+        let qb = (*ATT_S_BYTES / (nh * ((pos + t + 7) & !7) * 2)).clamp(1, *ATT_QB).min(t).max(1);
         let s = self.blas_buf(&self.att_s, nh * qb * ((pos + t + 7) & !7) * 2)?;
         let inv = self.blas_buf(&self.att_inv, t * nh * 4)?;
         for q0 in (0..t).step_by(qb) {
@@ -506,7 +568,7 @@ impl Gpu {
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default() })
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), att_acc: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default() })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -824,14 +886,17 @@ const RING: usize = 64 << 20;
 /// Mark events of the copy queue (`Gpu::mark`).
 const MARKS: usize = 64;
 
-const ATT_QB: usize = 1024;
-const ATT_S_BYTES: usize = 768 << 20;
+static ATT_FA: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_ATT_FA").is_ok_and(|v| v != "0"));
+/// Keys a tiled-attention step keeps in the score block: the bound on that scratch, not on the query block.
+static ATT_FA_KB: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_ATT_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048));
+static ATT_QB: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_ATT_QB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024));
+static ATT_S_BYTES: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_ATT_S_MB").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20).unwrap_or(768 << 20));
 static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ATT_DENSE_MAX: usize = 1 << 40;
 const BLAS_W_BYTES: usize = 384 << 20;
-const MOE_BATCH: usize = 32;
+static MOE_BATCH: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_MOE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(32));
 const MOE_C_BYTES: usize = 64 << 20;
 const MOE_ITEMS_MAX: usize = 2048;
 const MOE_ITEM_US: f32 = 10.0;
@@ -842,6 +907,10 @@ static DENSE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
 static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
+static MOE_PROF: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_PROF").is_ok());
+static MOE_PROF_SEC: std::sync::Mutex<[f64; 4]> = std::sync::Mutex::new([0.0; 4]);
+static MOE_NCALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MOE_CALL_CUR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const RING_MIN: usize = 256 << 10;
 
@@ -929,7 +998,17 @@ impl Backend for Gpu {
             return dot2(self);
         }
         MOE_PARTIAL.store(false, std::sync::atomic::Ordering::Relaxed);
-        match self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act) {
+        let call = MOE_NCALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120;
+        MOE_CALL_CUR.store(call, std::sync::atomic::Ordering::Relaxed);
+        let rr = self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act);
+        if *MOE_PROF && call == 3 {
+            if let Ok(mut m) = MOE_PROF_SEC.lock() {
+                crate::say!("moe prof ({}x{}, 3 matrices): conv+gather {:.0} ms, batched GEMM {:.0} ms, scatter {:.0} ms, {} rounds",
+                            rows, cols, m[0], m[1], m[2], m[3]);
+                *m = [0.0; 4];
+            }
+        }
+        match rr {
             Ok(()) => Ok(()),
             Err(e) if MOE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
             Err(e) => {
@@ -1509,7 +1588,9 @@ impl Backend for Gpu {
         if self.blas.is_some() && !ATT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
             && self.kv_k_mode < 4 && self.kv_v_mode < 4
             && sink == 0 && win == 0 && hd % 8 == 0 && nh % nkv == 0 && t >= 8 && pos + t <= ATT_DENSE_MAX {
-            match self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) {
+            let run = if *ATT_FA { self.attn_prefill_fa(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) }
+                      else { self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) };
+            match run {
                 Ok(()) => return Ok(()),
                 Err(e) if !ATT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) => {
                     crate::say!("hipblas attention: {e:#}; the flash kernel takes over");

@@ -587,7 +587,7 @@ fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
-        .chain(["kv_to_h", "q_to_h", "att_softmax", "att_scale", "blas_scatter", "x_gather_h", "x_gather_hg", "x_to_h", "blas_scatter_d"].map(String::from))
+        .chain(["kv_to_h", "q_to_h", "q_to_hg", "att_softmax", "att_tile_softmax", "att_scale", "att_out", "blas_scatter", "x_gather_h", "x_gather_hg", "x_to_h", "blas_scatter_d"].map(String::from))
         .collect()
 }
 

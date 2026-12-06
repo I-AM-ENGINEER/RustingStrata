@@ -12,6 +12,27 @@ use crate::weights::Prefetch;
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
 
+fn phase_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_PHASE").is_some())
+}
+
+static PHASE_MS: std::sync::Mutex<[f64; 4]> = std::sync::Mutex::new([0.0; 4]);
+static PHASE_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn phase_add(i: usize, d: std::time::Duration) {
+    if let Ok(mut m) = PHASE_MS.lock() { m[i] += d.as_secs_f64() * 1e3; }
+}
+
+fn phase_report(chunk_ms: f64) {
+    if let Ok(mut m) = PHASE_MS.lock() {
+        let o = PHASE_OTHER.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3;
+        crate::say!("phase: chunk {:.0} ms = mixer {:.0} (attn {:.0}) + ffn {:.0} + loop-other {:.0} + outside {:.0}",
+                    chunk_ms, m[0], m[1], m[2], o, chunk_ms - m[0] - m[2] - o);
+        *m = [0.0; 4];
+    }
+}
+
 /// `STRATA_ZERO_COPY_EXPERTS=1`: the GEMMs of a missed expert read its weights in place, from the file pages
 /// `STRATA_MLOCK_EXPERTS` registered with the device (`Backend::host_ptr`, HIP only), instead of a staged copy.
 /// Off by default because it is slower. A direct read moves the same bytes over the link as the copy (an expert's
@@ -510,6 +531,11 @@ impl GpuModel<'_> {
         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
         let trace = std::env::var("STRATA_NAN_TRACE").is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
         let mut tr = String::new();
+        let ph_t0 = std::time::Instant::now();
+        if phase_on() && self.pos == 0 {
+            crate::say!("dims: ne {} nh {} nkv {} hd {} ff {} shexp {} exp {} used {} ffe {}",
+                        c.n_embd, c.n_head, c.n_head_kv, c.head_dim, c.n_ff, c.n_ff_shexp, c.n_expert, c.n_expert_used, c.n_ff_exp);
+        }
         let probe = |tr: &mut String, what: &str, b: &Buf, o: u64, w: usize, rows: usize| -> anyhow::Result<()> {
             if !trace { return Ok(()); }
             let v: Vec<f32> = g.get(b, ((o - b.addr()) / 4) as usize, rows * w)?;
@@ -569,6 +595,8 @@ impl GpuModel<'_> {
             })
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            if phase_on() { g.sync()?; }
+            let ph_oth = std::time::Instant::now();
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let early = if let Some(experts) = ahead.take() {
                 experts
@@ -634,6 +662,9 @@ impl GpuModel<'_> {
                 }
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
+            if phase_on() { g.sync()?; }
+            if phase_on() { PHASE_OTHER.fetch_add(ph_oth.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
+            let ph_mx = std::time::Instant::now();
             match &ly.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
                     let (eb, eg) = (at(l.e), at(l.e + n * nv));
@@ -757,11 +788,13 @@ impl GpuModel<'_> {
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
+                    let ph_at = std::time::Instant::now();
                     if rows.is_none() {
                         g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
                     } else {
                         g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
                     }
+                    if phase_on() { g.sync()?; phase_add(1, ph_at.elapsed()); }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
@@ -769,6 +802,8 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
                 }
             }
+            if phase_on() { g.sync()?; phase_add(0, ph_mx.elapsed()); }
+            let ph_mid = std::time::Instant::now();
             probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
             if let Some((_, mhc_a, mhc_f)) = &ly.mhc {
                 let s = c.mhc_streams;
@@ -794,6 +829,8 @@ impl GpuModel<'_> {
                 }
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
+            if phase_on() { PHASE_OTHER.fetch_add(ph_mid.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); g.sync()?; }
+            let ph_ff = std::time::Instant::now();
             match &ly.ffn {
                 Ffn::Dense { gate, up, down } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
@@ -1103,6 +1140,8 @@ impl GpuModel<'_> {
                     if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
             }
+            if phase_on() { g.sync()?; phase_add(2, ph_ff.elapsed()); }
+            let ph_post = std::time::Instant::now();
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
             if il < c.n_layer {
@@ -1131,8 +1170,10 @@ impl GpuModel<'_> {
                     }
                 }
             }
+            if phase_on() { PHASE_OTHER.fetch_add(ph_post.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); g.sync()?; }
             g.kick()?;
         }
+        if phase_on() { g.sync()?; phase_report(ph_t0.elapsed().as_secs_f64() * 1e3); }
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
         }
