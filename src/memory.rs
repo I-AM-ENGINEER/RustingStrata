@@ -70,10 +70,11 @@ pub fn available_ram() -> Option<u64> {
 pub fn process_mem() -> Option<(u64, u64)> {
     #[cfg(windows)]
     {
+        // PROCESS_MEMORY_COUNTERS_EX: 2 DWORDs and 9 SIZE_Ts (80 bytes on x64); `private` (PrivateUsage) is the commit.
         #[repr(C)]
         struct Pmc {
             cb: u32, faults: u32, peak_ws: usize, ws: usize, peak_pf: usize, pf: usize,
-            peak_paged: usize, paged: usize, peak_np: usize, np: usize, pagefile: usize, peak_pagefile: usize,
+            peak_paged: usize, paged: usize, peak_np: usize, np: usize, pagefile: usize, private: usize,
         }
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -81,9 +82,9 @@ pub fn process_mem() -> Option<(u64, u64)> {
             fn GetCurrentProcess() -> isize;
         }
         let mut m = Pmc { cb: size_of::<Pmc>() as u32, faults: 0, peak_ws: 0, ws: 0, peak_pf: 0, pf: 0,
-            peak_paged: 0, paged: 0, peak_np: 0, np: 0, pagefile: 0, peak_pagefile: 0 };
+            peak_paged: 0, paged: 0, peak_np: 0, np: 0, pagefile: 0, private: 0 };
         if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) } != 0 {
-            return Some((m.ws as u64, m.pagefile as u64));
+            return Some((m.ws as u64, m.private as u64));
         }
     }
     #[cfg(target_os = "linux")]

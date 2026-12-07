@@ -6362,6 +6362,8 @@ extern "C" __global__ void att_tile_softmax(u16* s, u16* acc, float* mrun, float
     float mold = (k0 == 0) ? -3.402823466e38f : mrun[c];
     float mnew = fmaxf(mold, sm[0]);
     float corr = (mold == -3.402823466e38f) ? 0.f : ATT_EXP(mold - mnew);
+    // Every thread has read the max from sm[0] before it becomes the partial-sum slot below.
+    __syncthreads();
     u16* a = acc + (size_t)c * hd;
     for (int d = tid; d < hd; d += blockDim.x) a[d] = (k0 == 0) ? (u16)0 : f2h(h2f(a[d]) * corr);
     float sum = 0.f;
@@ -6373,7 +6375,9 @@ extern "C" __global__ void att_tile_softmax(u16* s, u16* acc, float* mrun, float
             if (sel) e = ATT_EXP(h2f(col[k]) - mnew);
         }
         sum += e;
-        col[k] = f2h(e * 0.000244140625f);
+        // 1/64 keeps the f16 accumulator's worst-case sum (rows/64 <= 1088 at 64k) far from the format's ceiling while
+        // keeping weights down to e = 0.004 normal; 1/4096 pushed everything below e = 0.25 into subnormals.
+        col[k] = f2h(e * 0.015625f);
     }
     sm[tid] = sum;
     __syncthreads();
@@ -6394,7 +6398,7 @@ extern "C" __global__ void att_out(float* out, const u16* acc, const float* srun
     if (i >= t * nh * hd) return;
     int d = i % hd, r = i / hd, h = r % nh, qq = r / nh;
     int crow = ((h / nhg) * t + qq) * nhg + h % nhg;
-    float s = srun[crow] > 0.f ? 4096.f / srun[crow] : 0.f;
+    float s = srun[crow] > 0.f ? 64.f / srun[crow] : 0.f;
     const u16* ap = acc + (size_t)crow * hd + d;
     float4 v = make_float4(h2f(ap[0]), h2f(ap[1]), h2f(ap[2]), h2f(ap[3]));
     if (qg) {

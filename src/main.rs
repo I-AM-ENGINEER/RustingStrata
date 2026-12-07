@@ -6657,7 +6657,7 @@ mod calibrate_cli_tests {
         let main_args = bench_sample_args(&s, &main_knobs, &[512], 2, Path::new("out.json"), None);
         assert!(!main_args.iter().any(|a| a == "--spec-type"));
         let bench = parse(main_args);
-        assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(1024), Some(513), Some(3)));
+        assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(ChunkArg::Fixed(1024)), Some(513), Some(3)));
 
         // Spec sweep: mtp, spec_type, draft_max, and ngram_n are indices (distinct from values) and clamp at len - 1.
         let mut spec = CalibSettings::new(PathBuf::from("m.gguf"));

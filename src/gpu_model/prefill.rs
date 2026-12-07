@@ -205,7 +205,7 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
         dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { ne * chunk } else { 0 },
-        ints: 3 * chunk * k,
+        ints: 4 * chunk * k,
         tiles: 2 * n_tiles,
         staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
     }
@@ -214,17 +214,22 @@ fn plan(m: &Model, chunk: usize) -> Plan {
 impl Scratch {
     pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
         let p = plan(m, chunk);
-        Scratch::with_slab(m, gpu, chunk, gpu.zeros::<f32>(p.total)?)
+        // `zeros` is already zeroed: `with_slab`'s memset is only for a slab that held something else.
+        Scratch::from_plan(gpu, chunk, gpu.zeros::<f32>(p.total)?, p)
     }
 
     /// `new` with the slab taken from elsewhere: `--chunk auto` lays the slab out in the arena that shares VRAM with
     /// the expert pool, so growing the buffer takes the pool's tail instead of a new allocation (`pf_set`). The slab is
-    /// zeroed here: `new` got a fresh `zeros` buffer, but this one may sit where the pool's evicted slots held quantized
-    /// weights, and regions like `mo` are accumulated into (`moe_combine_seq`: `x += y`) before anything writes them.
+    /// zeroed here: it may sit where the pool's evicted slots held quantized weights, and regions like `mo` are
+    /// accumulated into (`moe_combine_seq`: `x += y`) before anything writes them.
     pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf) -> anyhow::Result<Scratch> {
         let p = plan(m, chunk);
         anyhow::ensure!(slab.len() >= 4 * p.total, "prefill slab: {} bytes, {} needed for {chunk} tokens", slab.len(), 4 * p.total);
         gpu.memset(&slab)?;
+        Scratch::from_plan(gpu, chunk, slab, p)
+    }
+
+    fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan) -> anyhow::Result<Scratch> {
         Ok(Scratch {
             chunk, lay: p.lay,
             slab,
@@ -239,19 +244,24 @@ impl Scratch {
     /// Bytes of VRAM the slab of a scratch of `chunk` tokens takes (the region `--chunk auto` takes from the pool).
     pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
 
-    /// Bytes of VRAM a scratch of `chunk` tokens takes, without allocating it.
+    /// Bytes of VRAM a scratch of `chunk` tokens takes, without allocating it (`tiles` are `u64`, the rest is counted
+    /// in 4-byte elements).
     pub fn bytes_for(m: &Model, chunk: usize) -> usize {
         let p = plan(m, chunk);
-        4 * (p.total + p.feat + p.dflash_feat + p.dflash_mean + p.ints + p.tiles) + p.staging
+        4 * (p.total + p.feat + p.dflash_feat + p.dflash_mean + p.ints) + 8 * p.tiles + p.staging
     }
 
-    /// The largest chunk between `min` and `max` whose scratch fits `budget` bytes (a `--chunk auto` prefill sizes its
+    /// Bytes of the scratch's non-slab buffers: allocated outside the slab, so an arena must reserve them separately.
+    pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::bytes_for(m, chunk) - Scratch::slab_bytes(m, chunk) }
+
+    /// The largest chunk between `min` and `max` whose *slab* fits `budget` bytes (a `--chunk auto` prefill sizes its
     /// buffer to the prompt: a bigger buffer holds more rows of one pass, and every pass restages the experts it misses).
+    /// The slab is what the arena gives the buffer; the non-slab buffers are reserved separately (`extra_bytes`).
     pub fn fit_chunk(m: &Model, budget: usize, min: usize, max: usize) -> usize {
         let (mut lo, mut hi, mut best) = (min, max.max(min), min);
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            if Scratch::bytes_for(m, mid) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+            if Scratch::slab_bytes(m, mid) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
         }
         best
     }
@@ -261,6 +271,7 @@ impl Scratch {
         self.slab.len()
             + self.feat.as_ref().map_or(0, Buf::len)
             + self.dflash_feat.as_ref().map_or(0, Buf::len)
+            + self.dflash_mean.as_ref().map_or(0, Buf::len)
             + self.ints.len()
             + self.tiles.len()
             + self.staging.len()
@@ -311,11 +322,20 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        // `--chunk auto`: a failed grow may have left the buffer freed (`pf_set` drops the old one first). Put the resting
+        // buffer back instead of silently taking the token-by-token path for the rest of the run.
+        if self.pf.is_none() {
+            if let Some((min, _)) = self.pf_chunk_bounds() {
+                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
+            }
+        }
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
         if tokens.len() < self.short { return short(self); }
         // `--chunk auto`: a prompt long enough to pay for the switch runs in a buffer that holds it in fewer passes.
         self.pf_grow(tokens.len())?;
-        let chunk = self.pf.as_ref().map_or(chunk, |p| p.chunk);
+        // Every part runs the same pass, so the pass is bounded by the tightest part's buffer (`pf_set` fits each part
+        // to its own free VRAM: a split model can end with a smaller buffer on a later device).
+        let chunk = self.pf_chunk_min().min(chunk).max(1);
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
         self.kv_reserve(self.pos + tokens.len())?;
@@ -565,13 +585,14 @@ impl GpuModel<'_> {
             }
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
+        // `--chunk auto`: the request's pieces are done; the buffer's VRAM goes back to the expert cache, and the
+        // prompt's routing is placed now (the placement waited while the buffer was above its resting size). Before
+        // the draft sync, so its error cannot leave the buffer grown.
+        self.pf_end()?;
+        self.adapt_experts()?;
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
-        // `--chunk auto`: the request's pieces are done; the buffer's VRAM goes back to the expert cache, and the
-        // prompt's routing is placed now (the placement waited while the buffer was above its resting size).
-        self.pf_end()?;
-        self.adapt_experts()?;
         Ok((logits, reused))
     }
 
@@ -762,6 +783,9 @@ impl GpuModel<'_> {
         };
         let c = &self.m.cfg;
         let pf = self.pf.as_ref().unwrap();
+        // One pass runs on every part and each part's scratch is laid out for its own chunk: a longer `toks` would
+        // address past the slab (the split fits parts to their own free VRAM).
+        anyhow::ensure!(toks.len() <= pf.chunk, "prefill pass of {} tokens into a buffer of {}", toks.len(), pf.chunk);
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
         let d = c.hc_n.max(1) * ne;
         let tl2 = std::time::Instant::now();

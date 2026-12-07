@@ -153,6 +153,9 @@ pub struct ExpertCache {
     pub swaps: usize,
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
+    /// The pools are views of the `--chunk auto` arena, not allocations of their own: `resize` would move them out of
+    /// it and leave `fit_below`'s packing meaningless.
+    arena: bool,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -238,7 +241,7 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
 
 /// Whether the experts are read in place: `STRATA_MAP_EXPERTS=1`, unless a LoRA rewrites the weights after the load
 /// or `STRATA_EXPERT_MB` asks for the pools with an explicit slot budget.
-fn map_wanted(m: &Model) -> bool {
+pub(crate) fn map_wanted(m: &Model) -> bool {
     if !std::env::var_os("STRATA_MAP_EXPERTS").is_some_and(|v| v != "0") || !m.loras.is_empty() { return false; }
     if std::env::var_os("STRATA_EXPERT_MB").is_some() {
         crate::say!("expert pages: STRATA_EXPERT_MB sets an explicit slot budget, so the experts go to the pools (STRATA_MAP_EXPERTS ignored)");
@@ -332,7 +335,8 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped };
+        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
+            arena: arena.is_some() && !mapped };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -380,7 +384,9 @@ impl ExpertCache {
     /// ones are allocated, so another program can have their VRAM. Graphs captured before hold the old addresses: the
     /// caller clears them. Returns whether the slots changed.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
-        if self.mapped { return Ok(false); }
+        // The arena's pools are views of one allocation: a resize would allocate them beside it. The prefill buffer
+        // hands the VRAM back through `fit_below`, which keeps every pool's base.
+        if self.mapped || self.arena { return Ok(false); }
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
         let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
@@ -404,8 +410,12 @@ impl ExpertCache {
     /// 2.6 GB/s where the link takes 14-20, and this cache is copied whole on every prompt that grows the buffer.
     pub fn keep_evicted(&mut self, gpu: &dyn Backend, bytes: usize) -> bool {
         // One reservation a cache: replacing it would free pages the backend still holds registered, and a later
-        // allocation at the same address would pass `host_is_pinned` for the wrong range.
-        debug_assert!(self.evict.is_none(), "keep_evicted reserves one host cache");
+        // allocation at the same address would pass `host_is_pinned` for the wrong range. A hard refusal, not a debug
+        // assert: in release a second reservation would corrupt the pinned bookkeeping silently.
+        if self.evict.is_some() {
+            crate::say!("prefill host cache: already reserved; the second request for {bytes} MB is ignored");
+            return false;
+        }
         if bytes == 0 { return false }
         let t = std::time::Instant::now();
         let mut buf = Vec::new();
@@ -567,6 +577,7 @@ impl ExpertCache {
 
     /// Copy expert `e` of layer `il` into `slot` of its pool and point the table at it.
     fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool, pages: Pages) -> anyhow::Result<()> {
+        debug_assert!(!self.mapped, "a mapped cache reads every expert in place");
         // An expert the prefill buffer pushed out (`--chunk auto`) comes back from host memory, not from the model: its
         // slot-sized copy is exactly what a slot of this pool holds.
         if let Some(ev) = self.evict.as_mut() {
@@ -984,7 +995,7 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1018,7 +1029,7 @@ mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true,
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

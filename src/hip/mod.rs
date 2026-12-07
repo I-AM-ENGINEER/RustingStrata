@@ -730,8 +730,14 @@ impl Gpu {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + (off + i * RING) as u64) as *mut c_void,
                                                      g.host.add(a) as *const c_void, c.len(), ffi::MEMCPY_H2D, stream) };
             self.hip.check(r, "hipMemcpyAsync(htod ring)")?;
-            let ev = Event::new(&self.hip)?;
-            ev.record(stream)?;
+            // The copy is in flight: if its event cannot be recorded, it must still finish before this region is reused.
+            let ev = match Event::new(&self.hip).and_then(|ev| ev.record(stream).map(|()| ev)) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    let _ = unsafe { (self.hip.stream_sync)(stream) };
+                    return Err(e);
+                }
+            };
             g.busy.push_back((a, b, ev));
             g.head = b;
         }
@@ -1061,15 +1067,18 @@ impl CopyPool {
         }
         let parts = self.workers + 1;
         let job = CopyPart { src: src as usize, dst: dst as usize, len, parts, taken: Default::default(), finished: Default::default() };
-        *self.shared.job.lock().unwrap() = Some(job.clone());
-        self.shared.wake.notify_all();
-        let i = job.taken.fetch_add(1, Relaxed);
-        if i + 1 == job.parts { *self.shared.job.lock().unwrap() = None; }
-        if i < job.parts {
-            let (a, b) = (len * i / parts, len * (i + 1) / parts);
-            unsafe { std::ptr::copy_nonoverlapping(src.add(a), dst.add(a), b - a) };
+        // The caller claims its part under the lock, before any worker can see the job: a worker may claim more than one
+        // part, and if the caller lost its own claim the wait below would end one copy short of the real work.
+        {
+            let mut j = self.shared.job.lock().unwrap();
+            debug_assert!(j.is_none(), "CopyPool::copy is not reentrant (calls are serialized by the staging mutex)");
+            job.taken.fetch_add(1, Relaxed);
+            *j = Some(job.clone());
         }
-        while job.finished.load(Acquire) < job.parts - 1 { std::hint::spin_loop(); }
+        self.shared.wake.notify_all();
+        let b = len / parts;
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, b) };
+        while job.finished.load(Acquire) < job.parts - 1 { std::thread::yield_now(); }
     }
 }
 
@@ -1355,9 +1364,13 @@ impl Backend for Gpu {
     /// Queued on the compute stream, behind the copies this one must follow and ahead of the next sync: the expert
     /// cache's spill runs a copy a slot, and a sync a copy cost more than the copy.
     fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
-        anyhow::ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
+        anyhow::ensure!(off.checked_add(dst.len()).is_some_and(|end| end <= src.len()),
+            "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
+        // The same queue `htod` would pick: a host buffer read by a beside copy must not be written by a copy on the
+        // main stream (no ordering between the two).
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
         let r = unsafe { (self.hip.memcpy_async)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
-                                                 ffi::MEMCPY_D2H, self.stream) };
+                                                 ffi::MEMCPY_D2H, st) };
         self.hip.check(r, "hipMemcpyAsync(dtoh)")
     }
 
