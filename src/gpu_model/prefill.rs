@@ -270,11 +270,11 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
-            let t0 = std::time::Instant::now();
             let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
             if reused > 0 {
                 crate::say!(
@@ -286,8 +286,10 @@ impl GpuModel<'_> {
             return Ok(logits);
         }
         let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        let pass = t0.elapsed();
         // `--chunk auto`: the prompt is done, so the buffer's VRAM goes back to the expert cache before the reply runs.
         let done = self.pf_end().and_then(|()| self.adapt_experts());
+        let end = t0.elapsed();
         let r = r?;
         done?;
         if fresh {
@@ -296,6 +298,11 @@ impl GpuModel<'_> {
             self.tail_mut().ext_draft_pend.extend_from_slice(tokens);
         }
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        if phase_on() {
+            crate::say!("ttft: {} tok: pass {:.0} ms, end+adapt {:.0} ms, draft {:.0} ms, total {:.0} ms",
+                        tokens.len(), pass.as_secs_f64() * 1e3, (end - pass).as_secs_f64() * 1e3,
+                        t0.elapsed().as_secs_f64() * 1e3 - end.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
+        }
         Ok(r)
     }
 
@@ -727,15 +734,24 @@ impl GpuModel<'_> {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
-                let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
                 // Rows dequantized (and un-rotated) on the rayon pool: one thread took ~300 ms a 4096-token chunk on
-                // the head part, outside its GPU work, and set the whole pipeline's pace.
+                // the head part, outside its GPU work, and set the whole pipeline's pace. The PLE rows go the same way:
+                // its rows are unbuffered reads, and 16 syscalls a token in one thread cost ~1 s of a 4k chunk.
                 use rayon::prelude::*;
                 let (m, ne) = (&self.m, self.m.cfg.n_embd);
+                let pe: Vec<f32> = match self.ple_ring.is_some() {
+                    false => Vec::new(),
+                    true => {
+                        let (d, heads) = (self.m.cfg.n_embd_ple, self.m.cfg.n_embd / self.m.cfg.n_embd_ple);
+                        let rows: Vec<Vec<u64>> = toks.iter().map(|&tk| self.m.ple_rows(&mut self.ple_prev, tk)).collect();
+                        let mut pe = vec![0f32; toks.len() * d * heads];
+                        pe.par_chunks_mut(d * heads).zip(rows.par_iter()).for_each(|(o, rs)| self.m.ple_read(rs, o));
+                        pe
+                    }
+                };
                 let mut e = vec![0f32; toks.len() * ne * hcn];
                 e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
-                    let x = m.embed(tk);
-                    for h in o.chunks_mut(ne) { h.copy_from_slice(&x); }
+                    for h in o.chunks_mut(ne) { m.embed_into(tk, h); }
                 });
                 owned = (e, pe);
                 (&owned.0, &owned.1)
