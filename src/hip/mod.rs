@@ -1133,6 +1133,7 @@ static DENSE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 static DENSE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
+static MOE_DOT2: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_DOT2").is_ok_and(|v| v != "0"));
 static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
 static MOE_PROF: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_PROF").is_ok());
 static MOE_PROF_AT: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_MOE_PROF_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
@@ -1255,7 +1256,7 @@ impl Backend for Gpu {
         let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else { return dot2(self) };
         if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none() || self.int8_gemm(ty)
             || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
-            || x_stride % 4 != 0 || y_stride % 4 != 0 || x_stride < cols || y_stride < rows {
+            || x_stride % 4 != 0 || y_stride % 4 != 0 || x_stride < cols || y_stride < rows || *MOE_DOT2 {
             return dot2(self);
         }
         MOE_PARTIAL.store(false, std::sync::atomic::Ordering::Relaxed);

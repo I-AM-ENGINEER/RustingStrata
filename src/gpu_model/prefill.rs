@@ -31,6 +31,9 @@ fn phase_on() -> bool {
 static PHASE_MS: std::sync::Mutex<[f64; 8]> = std::sync::Mutex::new([0.0; 8]);
 static PHASE_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PHASE_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_PLAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_MID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_POST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn phase2() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -48,8 +51,10 @@ fn phase_report(chunk_ms: f64) {
         crate::say!("phase: chunk {:.0} ms = mixer {:.0} (attn {:.0}) + ffn {:.0} + loop-other {:.0} + outside {:.0}",
                     chunk_ms, m[0], m[1], m[2], o, chunk_ms - m[0] - m[2] - o);
         if phase2() {
-            crate::say!("phase2: ffn {:.0} = route {:.0} + pack {:.0} + experts {:.0} + combine {:.0}; {} staged + {} resident experts",
-                        m[2], m[4], m[5], m[6], m[7], n >> 32, n & 0xffff_ffff);
+            let g = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3;
+            let (pl, mid, post) = (g(&PHASE_PLAN), g(&PHASE_MID), g(&PHASE_POST));
+            crate::say!("phase2: ffn {:.0} = route {:.0} + pack {:.0} + experts {:.0} + combine {:.0}; other {:.0} = plan {:.0} + pre {:.0} + mid {:.0} + post {:.0}; {} staged + {} resident experts",
+                        m[2], m[4], m[5], m[6], m[7], o, pl, o - pl - mid - post, mid, post, n >> 32, n & 0xffff_ffff);
         }
         *m = [0.0; 8];
     }
@@ -809,8 +814,11 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+        // Off by default: `copy_beside` runs the staging on the calling thread and the main stream on this backend,
+        // so the whole prompt's host copies were serialized ahead of each mixer (1.5 s of an 8k pass); staged from the
+        // routed block instead, the same copies run behind the layer's GEMMs.
         let early_enabled = rows.is_none() && g.beside_overlaps()
-            && std::env::var("STRATA_STAGE_EARLY").map(|v| v != "0").unwrap_or(true);
+            && std::env::var("STRATA_STAGE_EARLY").map(|v| v != "0").unwrap_or(false);
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
@@ -850,6 +858,7 @@ impl GpuModel<'_> {
             if phase_on() { g.sync()?; }
             let ph_oth = std::time::Instant::now();
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
+            let ph_pl = std::time::Instant::now();
             let early = if let Some(experts) = ahead.take() {
                 experts
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
@@ -859,6 +868,7 @@ impl GpuModel<'_> {
             } else {
                 Vec::new()
             };
+            if phase2() { PHASE_PLAN.fetch_add(ph_pl.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
             if il < c.n_layer {
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
@@ -1134,7 +1144,7 @@ impl GpuModel<'_> {
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
             pp.mark(&**g, pf_prof::POST)?;
-            if phase_on() { PHASE_OTHER.fetch_add(ph_mid.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); g.sync()?; }
+            if phase_on() { PHASE_OTHER.fetch_add(ph_mid.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); if phase2() { PHASE_MID.fetch_add(ph_mid.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); } g.sync()?; }
             let ph_ff = std::time::Instant::now();
             let mut ph_t = ph_ff;
             match &ly.ffn {
@@ -1493,7 +1503,7 @@ impl GpuModel<'_> {
                     }
                 }
             }
-            if phase_on() { PHASE_OTHER.fetch_add(ph_post.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); g.sync()?; }
+            if phase_on() { PHASE_OTHER.fetch_add(ph_post.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); if phase2() { PHASE_POST.fetch_add(ph_post.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); } g.sync()?; }
             g.kick()?;
         }
         if phase_on() { g.sync()?; phase_report(ph_t0.elapsed().as_secs_f64() * 1e3); }
