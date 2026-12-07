@@ -85,6 +85,7 @@ pub struct Gpu {
     att_q: std::cell::RefCell<Option<Buf>>,
     att_s: std::cell::RefCell<Option<Buf>>,
     att_inv: std::cell::RefCell<Option<Buf>>,
+    att_acc: std::cell::RefCell<Option<Buf>>,
     blas_w: std::cell::RefCell<Option<Buf>>,
     blas_x: std::cell::RefCell<Option<Buf>>,
     blas_y: std::cell::RefCell<Option<Buf>>,
@@ -390,6 +391,59 @@ impl Gpu {
         Ok(())
     }
 
+    fn attn_prefill_fa(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
+                       scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, n) = (pos + t, nkv * hd);
+        let nhg = nh / nkv;
+        let kb0 = ATT_FA_KB.min(rows.next_multiple_of(256)).max(256);
+        let rp = rows.div_ceil(kb0) * kb0;
+        let kv_bytes = rp * n * 2;
+        let k16 = self.blas_buf(&self.att_kv, 2 * kv_bytes)?;
+        let v16 = k16 + kv_bytes as u64;
+        launch!(self, "kv_to_h", cfg(((rows * n / 8).div_ceil(256) as u32, 1), 256, 0),
+                kc, vc, k16, v16, rows as i32, n as i32, hd as i32);
+        if rp > rows {
+            self.hip.check(unsafe { (self.hip.memset_async)((v16 + (rows * n * 2) as u64) as *mut c_void, 0,
+                                                           (rp - rows) * n * 2, self.stream) }, "hipMemsetAsync")?;
+        }
+        let q16 = self.blas_buf(&self.att_q, t * nh * hd * 2)?;
+        launch!(self, "q_to_hg", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
+                q, q16, t as i32, nh as i32, nhg as i32, hd as i32, scale);
+        let qb1 = ATT_FA_QB.min(t).max(8);
+        let kb = kb0;
+        let s = self.blas_buf(&self.att_s, kb * qb1 * nhg * 2)?;
+        let acc = self.blas_buf(&self.att_acc, t * nh * hd * 2)?;
+        let inv = self.blas_buf(&self.att_inv, t * nh * 8)?;
+        let srun = inv + (t * nh * 4) as u64;
+        let mut q0 = 0;
+        while q0 < t {
+            let b = qb1.min(t - q0);
+            let nc = b * nhg;
+            for g in 0..nkv {
+                let mut k0 = 0;
+                while k0 < rp {
+                    let kt = kb;
+                    let ago = (((g * t + q0) * nhg) * hd * 2) as u64;
+                    let aro = (((g * t + q0) * nhg) * 4) as u64;
+                    blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, kt, nc, hd, 1.0,
+                                         k16 + ((k0 * n + g * hd) * 2) as u64, n,
+                                         q16 + (((g * t + q0) * nhg) * hd * 2) as u64, hd, 0.0, s, kt)?;
+                    launch!(self, "att_tile_softmax", cfg((nc as u32, 1), 256, 0),
+                            s, acc + ago, inv + aro, srun + aro, kt as i32, nc as i32, k0 as i32, pos as i32,
+                            q0 as i32, nhg as i32, hd as i32, qm, mw as i32);
+                    blas.gemm_ex_f16_f16(ffi::BLAS_OP_N, ffi::BLAS_OP_N, hd, nc, kt, 1.0,
+                                         v16 + ((k0 * n + g * hd) * 2) as u64, n, s, kt, 1.0, acc + ago, hd)?;
+                    k0 += kt;
+                }
+            }
+            q0 += b;
+        }
+        launch!(self, "att_out", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
+                out, acc, srun, qg, t as i32, nh as i32, nhg as i32, hd as i32);
+        Ok(())
+    }
+
     fn attn_prefill_blas(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
                          scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
         let blas = self.blas.as_ref().unwrap();
@@ -510,7 +564,7 @@ impl Gpu {
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), att_acc: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)) })
     }
 
@@ -879,6 +933,9 @@ const MARKS: usize = 64;
 
 const ATT_QB: usize = 1024;
 const ATT_S_BYTES: usize = 768 << 20;
+const ATT_FA_KB: usize = 4096;
+const ATT_FA_QB: usize = 1024;
+static ATT_FA: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_ATT_FA").is_ok_and(|v| v != "0"));
 static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1590,7 +1647,9 @@ impl Backend for Gpu {
         if self.blas.is_some() && !ATT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
             && self.kv_k_mode < 4 && self.kv_v_mode < 4
             && sink == 0 && win == 0 && hd % 8 == 0 && nh % nkv == 0 && t >= 8 && pos + t <= ATT_DENSE_MAX {
-            match self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) {
+            let run = if *ATT_FA { self.attn_prefill_fa(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) }
+                      else { self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) };
+            match run {
                 Ok(()) => return Ok(()),
                 Err(e) if !ATT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) => {
                     crate::say!("hipblas attention: {e:#}; the flash kernel takes over");

@@ -6241,6 +6241,15 @@ extern "C" __global__ void q_to_h(const float* q, u16* out, int n, float scale) 
     *(uint2*)(out + i) = make_uint2(h2pack(v.x * scale, v.y * scale), h2pack(v.z * scale, v.w * scale));
 }
 
+extern "C" __global__ void q_to_hg(const float* q, u16* out, int t, int nh, int nhg, int hd, float scale) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= t * nh * hd) return;
+    int d = i % hd, r = i / hd;
+    int hl = r % nhg, qq = (r / nhg) % t, g = r / (nhg * t);
+    const float* src = q + (size_t)(qq * nh + g * nhg + hl) * hd + d;
+    *(uint2*)(out + i) = make_uint2(h2pack(src[0] * scale, src[1] * scale), h2pack(src[2] * scale, src[3] * scale));
+}
+
 #if STRATA_HIP
 __device__ __forceinline__ float att_exp(float x) {
     float y = x * 1.442695041f, r;
@@ -6328,6 +6337,74 @@ extern "C" __global__ void att_softmax(u16* s, float* inv, int qb, int L, int po
     u16* row = s + (size_t)(r % nh) * qb * L + (size_t)i * L;
     if (qm) att_softmax_wave<true>(row, inv + r, n, L, qm + (size_t)(q0 + i) * mw);
     else att_softmax_wave<false>(row, inv + r, n, L, 0);
+}
+
+extern "C" __global__ void att_tile_softmax(u16* s, u16* acc, float* mrun, float* srun, int KB, int ncol, int k0,
+                                            int pos, int q0, int nhg, int hd, const unsigned* qm, int mw) {
+    int c = blockIdx.x, tid = threadIdx.x;
+    if (c >= ncol) return;
+    int qq = q0 + c / nhg, n = pos + qq + 1, kmax = min(KB, n - k0);
+    const unsigned* mr = qm ? qm + (size_t)qq * mw : nullptr;
+    u16* col = s + (size_t)c * KB;
+    __shared__ float sm[256];
+    float m = -3.402823466e38f;
+    for (int k = tid; k < KB; k += blockDim.x) {
+        if (k >= kmax) continue;
+        if (mr) { int kk = k0 + k; if (!((mr[kk >> 7] >> ((kk >> 2) & 31)) & 1u)) continue; }
+        m = fmaxf(m, h2f(col[k]));
+    }
+    sm[tid] = m;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) sm[tid] = fmaxf(sm[tid], sm[tid + o]);
+        __syncthreads();
+    }
+    float mold = (k0 == 0) ? -3.402823466e38f : mrun[c];
+    float mnew = fmaxf(mold, sm[0]);
+    float corr = (mold == -3.402823466e38f) ? 0.f : ATT_EXP(mold - mnew);
+    __syncthreads();
+    u16* a = acc + (size_t)c * hd;
+    for (int d = tid; d < hd; d += blockDim.x) a[d] = (k0 == 0) ? (u16)0 : f2h(h2f(a[d]) * corr);
+    float sum = 0.f;
+    for (int k = tid; k < KB; k += blockDim.x) {
+        float e = 0.f;
+        if (k < kmax) {
+            bool sel = true;
+            if (mr) { int kk = k0 + k; sel = ((mr[kk >> 7] >> ((kk >> 2) & 31)) & 1u) != 0; }
+            if (sel) e = ATT_EXP(h2f(col[k]) - mnew);
+        }
+        sum += e;
+        col[k] = f2h(e * 0.00390625f);
+    }
+    sm[tid] = sum;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) sm[tid] += sm[tid + o];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float sold = (k0 == 0) ? 0.f : srun[c];
+        srun[c] = sold * corr + sm[0];
+        mrun[c] = mnew;
+    }
+}
+
+extern "C" __global__ void att_out(float* out, const u16* acc, const float* srun, const float* qg,
+                                   int t, int nh, int nhg, int hd) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= t * nh * hd) return;
+    int d = i % hd, r = i / hd, h = r % nh, qq = r / nh;
+    int crow = ((h / nhg) * t + qq) * nhg + h % nhg;
+    float s = srun[crow] > 0.f ? 256.f / srun[crow] : 0.f;
+    const u16* ap = acc + (size_t)crow * hd + d;
+    float4 v = make_float4(h2f(ap[0]), h2f(ap[1]), h2f(ap[2]), h2f(ap[3]));
+    if (qg) {
+        const float* g = qg + (size_t)qq * nh * 2 * hd + (size_t)h * 2 * hd + hd + d;
+        v.x *= s * sigmoid(g[0]); v.y *= s * sigmoid(g[1]); v.z *= s * sigmoid(g[2]); v.w *= s * sigmoid(g[3]);
+    } else {
+        v.x *= s; v.y *= s; v.z *= s; v.w *= s;
+    }
+    *(float4*)(out + i) = v;
 }
 
 extern "C" __global__ void att_scale(float* out, const float* inv, const float* qg, int nh, int hd, int n) {
