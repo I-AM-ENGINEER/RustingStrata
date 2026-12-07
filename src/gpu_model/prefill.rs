@@ -322,9 +322,10 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
-        // `--chunk auto`: a failed grow may have left the buffer freed (`pf_set` drops the old one first). Put the resting
-        // buffer back instead of silently taking the token-by-token path for the rest of the run.
-        if self.pf.is_none() {
+        // `--chunk auto`: a failed grow may have left a buffer freed (`pf_set` drops the old one first). Put the resting
+        // buffers back instead of silently taking the token-by-token path for the rest of the run. Any part can be the
+        // one that failed, not only the head.
+        if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
             }
@@ -497,6 +498,8 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
         if c.mrope_sections.is_none() { return Ok(0); }
+        // The pass runs on every part: the tightest scratch bounds it (`pf_chunk_min`).
+        let chunk = self.pf_chunk_min().min(chunk).max(1);
         let n = embs.len().min(chunk).min(pos.len().saturating_sub(1));
         if n < 2 { return Ok(0); }
         let segs = crate::backend::mrope_segments(&pos[..n]);
@@ -743,6 +746,11 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        // One pass runs on every part and each part's scratch is laid out for its own chunk: a longer `toks` would
+        // address past the slab (the split fits parts to their own free VRAM). Checked before anything mutates state
+        // (the PLE history below does), so a rejected pass can be retried.
+        let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
+        anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
@@ -783,9 +791,6 @@ impl GpuModel<'_> {
         };
         let c = &self.m.cfg;
         let pf = self.pf.as_ref().unwrap();
-        // One pass runs on every part and each part's scratch is laid out for its own chunk: a longer `toks` would
-        // address past the slab (the split fits parts to their own free VRAM).
-        anyhow::ensure!(toks.len() <= pf.chunk, "prefill pass of {} tokens into a buffer of {}", toks.len(), pf.chunk);
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
         let d = c.hc_n.max(1) * ne;
         let tl2 = std::time::Instant::now();

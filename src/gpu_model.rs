@@ -2071,14 +2071,25 @@ Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple
     /// Tokens the prefill buffer holds now (0 without one).
     pub fn pf_chunk(&self) -> usize { self.pf.as_ref().map_or(0, |p| p.chunk) }
     /// The smallest prefill buffer among the parts: a split model fits each part to its own free VRAM, and one pass
-    /// runs on every part, so a pass must fit the tightest (`prefill_with` chunks by this).
+    /// runs on every part, so a pass must fit the tightest (`prefill_with` chunks by this). 0 when a part has none.
     pub(super) fn pf_chunk_min(&self) -> usize {
-        let (mut min, mut part) = (usize::MAX, Some(self));
+        let (mut min, mut all) = (usize::MAX, true);
+        let mut part = Some(self);
         while let Some(q) = part {
-            if let Some(p) = q.pf.as_ref() { min = min.min(p.chunk); }
+            match q.pf.as_ref() { Some(p) => min = min.min(p.chunk), None => all = false }
             part = q.next.as_deref();
         }
-        if min == usize::MAX { 0 } else { min }
+        if !all || min == usize::MAX { 0 } else { min }
+    }
+
+    /// Whether any part of a split model has no prefill buffer (a failed `pf_set` can leave one that way).
+    pub(super) fn pf_missing(&self) -> bool {
+        let mut part = Some(self);
+        while let Some(q) = part {
+            if q.pf.is_none() { return true }
+            part = q.next.as_deref();
+        }
+        false
     }
     /// Rows the buffers sized by the chunk must hold (the scratch, the QSA mask, `bt`'s tables).
     pub(super) fn pf_rows_max(&self) -> usize {
@@ -2167,6 +2178,7 @@ Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple
         let Some((min, max)) = self.pf_chunk_bounds() else { return Ok(()) };
         // Every part must hold the pass: one part's smaller buffer is a reason to try again, not to skip.
         if tokens <= self.pf_chunk_min() { return Ok(()) }
+        let max = max.max(1);
         let passes = tokens.div_ceil(max).max(1);
         let want = tokens.div_ceil(passes).next_multiple_of(256).min(max);
         self.pf_set(want.max(min))
@@ -2176,7 +2188,14 @@ Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple
     /// VRAM back, so the reply and the next short request run with every expert slot the model's VRAM allows.
     pub fn pf_end(&mut self) -> anyhow::Result<()> {
         let Some((min, _)) = self.pf_chunk_bounds() else { return Ok(()) };
-        if self.pf_chunk() > min { self.pf_set(min)?; }
+        // Any part, not just the head: `pf_set` fits each part to its own free VRAM.
+        let mut big = false;
+        let mut part = Some(&*self);
+        while let Some(q) = part {
+            if q.pf.as_ref().is_some_and(|p| p.chunk > min) { big = true; }
+            part = q.next.as_deref();
+        }
+        if big { self.pf_set(min)?; }
         Ok(())
     }
 

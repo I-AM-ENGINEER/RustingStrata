@@ -312,9 +312,13 @@ impl ExpertCache {
                 let total: usize = pool_specs.iter().map(|&(b, k)| b * k).sum();
                 let frac = (bytes as f64 / total.max(1) as f64).min(1.0);
                 let mut at = a.addr();
+                // One slot a pool is a floor, so the packed sum can exceed `bytes` for a small arena and many pools;
+                // the strip must end inside the arena, or the slab view would overlap it.
+                let mut left = bytes;
                 let mut out = Vec::with_capacity(pool_specs.len());
                 for &(stride, k) in &pool_specs {
-                    let slots = pool_slots(frac, k, 1);
+                    let slots = pool_slots(frac, k, 1).min(left / stride.max(1));
+                    left -= slots * stride;
                     out.push(Pool { buf: Buf::new(at, slots * stride, a.clone()), slot_bytes: stride, owner: Vec::with_capacity(slots) });
                     at += (slots * stride) as u64;
                 }
@@ -474,15 +478,22 @@ impl ExpertCache {
                 out_why = "host memory full";
                 break;
             }
-            self.layers[il].as_mut().unwrap().table[e] = -1;
             let mut moved = None;
             if victim != last {
                 let (tl, te) = self.pools[p].owner[last];
-                gpu.dtod(&self.pools[p].buf, last * stride, &self.pools[p].buf, victim * stride, stride)?;
+                if let Err(err) = gpu.dtod(&self.pools[p].buf, last * stride, &self.pools[p].buf, victim * stride, stride) {
+                    // The compaction failed: the expert is still resident, so the host copy is given back and nothing
+                    // the tables see has changed.
+                    if let Some(ev) = self.evict.as_mut() {
+                        if let Some((o, b)) = ev.at.remove(&(il, e)) { ev.give(o, b); }
+                    }
+                    return Err(err);
+                }
                 self.pools[p].owner[victim] = (tl, te);
                 self.layers[tl].as_mut().unwrap().table[te] = victim as i32;
                 moved = Some(tl);
             }
+            self.layers[il].as_mut().unwrap().table[e] = -1;
             self.pools[p].owner.pop();
             let base = self.pools[p].buf.addr();
             let view = Buf::new(base, last * stride, self.pools[p].buf.clone());
