@@ -69,6 +69,7 @@ fn phase_report(chunk_ms: f64) {
 /// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
 /// staged, 894/892 in place. The logits are bit-identical either way.
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 10;
@@ -566,6 +567,7 @@ impl GpuModel<'_> {
         let logits = self.prefill_with(&tokens[keep..], between)?;
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        self.reply_base = tokens.to_vec();
         // `--chunk auto`: the request's pieces are done; the buffer's VRAM goes back to the expert cache, and the
         // prompt's routing is placed now (the placement waited while the buffer was above its resting size).
         self.pf_end()?;
@@ -578,6 +580,7 @@ impl GpuModel<'_> {
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
+        self.reply_base.clear();
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
         if self.windowed(self.cur) { self.reset()?; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
@@ -1068,6 +1071,9 @@ impl GpuModel<'_> {
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
+                    // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
+                    // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
+                    if il == c.n_layer && qsa.is_none() && !*MTP_FILL_FULL { g.kick()?; continue; }
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
@@ -1223,7 +1229,7 @@ impl GpuModel<'_> {
                     for &e in &ids { off[e as usize + 1] += 1; }
                     for e in 0..c.n_expert { off[e + 1] += off[e]; }
                     let lx = cache.layer(il).unwrap();
-                    let (pool, stride) = cache.base(lx);
+                    let wa = cache.mat_addrs(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
                     let probe_cpu = cpu_enabled && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
@@ -1335,7 +1341,7 @@ impl GpuModel<'_> {
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
                     let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
-                        .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, lx.mats.each_ref().map(|m| pool + (s as usize * stride + m.off) as u64))) }).collect();
+                        .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, wa.map(|(w, st)| w + (s as usize * st) as u64))) }).collect();
                     let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
                     if phase2() {
                         PHASE_N.fetch_add(((staged.iter().map(Vec::len).sum::<usize>() as u64) << 32) | res.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1483,9 +1489,23 @@ impl GpuModel<'_> {
                         stage_early(cache, il + 1, &experts)?;
                         ahead = Some(experts);
                     }
+                    // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows
+                    // (expert -1 here) come from `expert_rows` with their delta added.
+                    if let Some(ds) = self.lora_down.get(&il) {
+                        let mut rexp = vec![-1i32; t * k];
+                        for e in (0..c.n_expert).filter(|e| cpu_experts.binary_search(e).is_err()) {
+                            for s in row_ranges[e].clone() { rexp[s] = e as i32; }
+                        }
+                        g.put(&rexp, &pf.ints, 3 * n * k)?;
+                        let (re, tmp) = (pf.ints.addr() + 4 * (3 * n * k) as u64, self.lora_tmp.as_ref().unwrap().addr());
+                        for d in ds {
+                            g.lora_rows(d.a.addr(), d.b.addr(), d.rank, c.n_ff_exp, ne, d.nexp, at(l.ge), 0, t * k, re, re, 0, d.mult, tmp, 1, at(l.ye))?;
+                        }
+                    }
                     // The combine adds into `mo` (hc models) or into `x`: garbage there shows as a huge layer output.
                     if ly.hc.is_some() { probe(&mut tr, "mo", &pf.slab, at(l.mo), ne, t)?; }
-                    g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
+                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
             }
             pp.mark(&**g, pf_prof::MOE)?;

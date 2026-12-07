@@ -823,16 +823,23 @@ impl Gpu {
     /// `pair.1` (token stride `pair.2`).
     fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize,
                   pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
-        // gemvn takes 4 inputs at most; a larger batch (Inkling 2's draft verify, up to 16 rows) runs 4 at a time and
-        // quantizes x itself, since xq holds the scales of all nt rows after all the rows (as on CUDA).
+        // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
+        // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
         if nt > 4 {
             for t0 in (0..nt).step_by(4) {
                 let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * y_stride) as u64);
+                // The second matrix writes at y + pair.1 with a token stride of its own row count.
                 let y2 = if z == 2 { pair.1 + 4 * t0 as i64 * (pair.2 as i64 - y_stride as i64) } else { 0 };
-                self.gemvq_pair(w, xt, x_stride, 0, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
+                let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
+                self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
             }
             return Ok(());
         }
+        self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z)
+    }
+
+    /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
+    fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
@@ -848,12 +855,12 @@ impl Gpu {
             }
             return Ok(());
         }
-        if nt == 1 {
+        if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
             launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
             return Ok(());
         }
         let kn = k1.replacen("gemv", "gemvn", 1);
-        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
+        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3, xdo);
         Ok(())
     }
 
@@ -1188,11 +1195,26 @@ fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::R
 /// free to it and a budget taken from it squeezes them out (the compositor then fails to pin its framebuffer).
 /// Vulkan's memory budget already counts them.
 fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
+    static SHOWN_IGPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<usize>().ok();
     let free_where = |ours: &dyn Fn(&std::path::Path, usize) -> bool| std::fs::read_dir("/sys/class/drm").ok()?.flatten().find_map(|e| {
         let dev = e.path().join("device");
         let t = read(dev.join("mem_info_vram_total"))?;
         if !ours(&dev, t) { return None }
+        // Integrated GPU (unified memory): the VRAM figure is only the BIOS carve-out, and compute allocations come
+        // from the GTT pool, which is system RAM. Free is then what GTT has left, capped by what the host can give.
+        // MemAvailable counts the pages of the model this process maps, so a pool sized from it over-allocates by
+        // that much; HIP.md says so where it explains the pool's placement.
+        if total > t + (1 << 30) && let (Some(gt), Some(gu)) = (read(dev.join("mem_info_gtt_total")), read(dev.join("mem_info_gtt_used"))) {
+            let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines()
+                .find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())).map_or(usize::MAX, |k| k << 10);
+            // Once per process: this runs on every mem_info, and the numbers are the load's, not each query's.
+            if std::env::var_os("STRATA_VERBOSE").is_some() && !SHOWN_IGPU.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::say!("hip: integrated GPU, runtime total {} MiB, carve-out {} MiB, GTT {} of {} MiB used, host available {} MiB",
+                            total >> 20, t >> 20, gu >> 20, gt >> 20, avail >> 20);
+            }
+            return Some(gt.saturating_sub(gu).min(avail));
+        }
         Some(t.saturating_sub(read(dev.join("mem_info_vram_used"))?))
     });
     let at_bus = |dev: &std::path::Path, _| bus.is_some_and(|b| std::fs::canonicalize(dev).ok()
@@ -1299,6 +1321,15 @@ impl Backend for Gpu {
     /// The same for a range the device writes too (the expert cache's spills, which are read back the other way at the
     /// end of the prompt): registering it read-only would bar the copies that fill it.
     fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, false) }
+    /// Release the registration that holds `data` (the one `pin_host` answered `Ok(true)` from, which may be a
+    /// larger range the caller then keeps nothing of). A registration that only partly covers `data` is left alone.
+    fn unpin_host(&self, data: &[u8]) {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.write().unwrap().retain(|&(s, e, _)| {
+            if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; return false; }
+            true
+        });
+    }
     /// `htod` from a range this registered reads `src` directly, without the ring.
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());

@@ -183,7 +183,7 @@ struct Engine {    /// Render the inline progress panel and live metrics instead
     /// flags above hold for clients that send their own and cannot be told not to.
     #[arg(long)]
     force_sampling: bool,
-    /// CPU threads for expert work [default: calibrated, else physical cores on Linux with --gpu or --fast-cpu, else all logical cores].
+    /// CPU threads for expert work [default: calibrated, else physical cores with --gpu or --fast-cpu (Linux, Windows, macOS), else all logical cores].
     #[arg(long)]
     threads: Option<usize>,
     /// Match llama.cpp's CPU numerics on the GPU (q8_K activations, f32 prefill attention, f16 decode attention
@@ -471,6 +471,7 @@ impl Runner<'_> {
             _ => { self.reset()?; (self.prefill(&ids)?, 0) }
         };
         live.prefill_cached(reused);
+        detail!("prompt cache: {reused} of {} tokens reused, history {keep}", ids.len());
         Ok((ids, logits, reused))
     }
     /// Feed a prompt that contains image embeddings as a fresh sequence; on the GPU it reuses the earlier request's
@@ -486,6 +487,20 @@ impl Runner<'_> {
         }?;
         live.prefill_cached(reused);
         Ok((logits, reused))
+    }
+    /// Number of prefix rows `chat_image` would reuse for `keys` and `keep`, without mutating state.
+    fn cached_image_prefix(&self, keys: &[u32], keep: usize) -> usize {
+        match self {
+            Runner::Gpu(g) => g.cached_image_prefix(keys, keep),
+            _ => 0,
+        }
+    }
+    /// Temporarily ensure GPU 0 has at least `need` bytes of VRAM free while `f` runs.
+    fn with_vram_room<T>(&mut self, need: usize, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        match self {
+            Runner::Gpu(g) => g.with_vram_room(need, f),
+            _ => f(),
+        }
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
@@ -634,7 +649,8 @@ impl Engine {
     }
 
     fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
-        self.threads.or_else(|| cal["threads"].as_u64().map(|n| n as usize))
+        // `threads` 0 in a calibration file means unset.
+        self.threads.or_else(|| cal["threads"].as_u64().map(|n| n as usize).filter(|&n| n > 0))
             .or_else(|| if memory_bound { physical_cores() } else { None })
     }
 
@@ -1101,24 +1117,59 @@ struct ImageInput {
     hashes: Vec<u64>,
 }
 
-/// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
-/// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology; other platforms keep every logical CPU.
 /// Sizes rayon's global pool, which can be built once. Not from inside the pool of a `serve` load with the page's
 /// `threads`: that size is for that load only.
 fn global_pool(n: usize) {
     if rayon::current_thread_index().is_none() { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
 }
 
+/// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
+/// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology, Windows asks for its processor cores,
+/// macOS reads hw.physicalcpu; other platforms keep every logical CPU.
 fn physical_cores() -> Option<usize> {
+    #[allow(unused_mut, unused_assignments)]
+    let mut groups = 0;
     #[cfg(target_os = "linux")]
+    { groups = cpu_topology_groups(std::path::Path::new("/sys/devices/system/cpu")); }
+    #[cfg(windows)]
     {
-        let groups = cpu_topology_groups(std::path::Path::new("/sys/devices/system/cpu"));
-        let avail = std::thread::available_parallelism().map_or(0, |n| n.get());
-        if groups > 0 {
-            return Some(if avail > 0 { groups.min(avail) } else { groups });
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalProcessorInformationEx(relation: u32, buf: *mut u8, len: *mut u32) -> i32;
+        }
+        const RELATION_PROCESSOR_CORE: u32 = 0;
+        let mut len = 0u32;
+        unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+        let mut buf = vec![0u8; len as usize];
+        if len > 0 && unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } != 0 {
+            groups = count_info_records(&buf[..(len as usize).min(buf.len())]);
         }
     }
-    None
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(name: *const std::ffi::c_char, oldp: *mut std::ffi::c_void, oldlenp: *mut usize,
+                            newp: *mut std::ffi::c_void, newlen: usize) -> std::ffi::c_int;
+        }
+        let (mut cores, mut len) = (0i32, size_of::<i32>());
+        // SAFETY: `cores` is an i32 and `len` its size, as hw.physicalcpu wants.
+        let ok = unsafe { sysctlbyname(c"hw.physicalcpu".as_ptr(), (&raw mut cores).cast(), &mut len, std::ptr::null_mut(), 0) };
+        if ok == 0 && cores > 0 { groups = cores as usize; }
+    }
+    let avail = std::thread::available_parallelism().map_or(0, |n| n.get());
+    (groups > 0).then(|| if avail > 0 { groups.min(avail) } else { groups })
+}
+
+/// Records in a `GetLogicalProcessorInformationEx` buffer: each starts with its relationship and its size (two u32).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn count_info_records(buf: &[u8]) -> usize {
+    let (mut off, mut n) = (0, 0);
+    while let Some(size) = buf.get(off + 4..off + 8).map(|b| u32::from_ne_bytes(b.try_into().unwrap()) as usize) {
+        if size < 8 { break; }
+        off += size;
+        n += 1;
+    }
+    n
 }
 
 /// Distinct `thread_siblings_list` values under `dir` (one per physical core).
@@ -1136,30 +1187,181 @@ fn cpu_topology_groups(dir: &std::path::Path) -> usize {
     groups.len()
 }
 
-/// Decode and encode every `--image` with the projector at `mmproj`. The last call's encodings are kept by source:
-/// a chat client sends its images again with every turn.
-fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
-    use std::hash::{Hash, Hasher};
-    type Encoded = (u64, (usize, usize), Vec<Vec<f32>>);
-    static LAST: std::sync::Mutex<Vec<Encoded>> = std::sync::Mutex::new(Vec::new());
-    let mut last = std::mem::take(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut projector = None;
-    let mut kept = Vec::with_capacity(images.len());
-    for src in images {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (mmproj, src).hash(&mut h);
-        let key = h.finish();
-        if let Some(i) = last.iter().position(|e| e.0 == key) { kept.push(last.swap_remove(i)); continue; }
-        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
-        let img = vision::load_image(src)?;
-        let t0 = Instant::now();
-        let (feats, nx, ny) = vision::encode_image(projector, &img)?;
-        say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
-        kept.push((key, (nx, ny), feats));
+const IMAGE_CACHE_MAX_BYTES: usize = 512 << 20;
+const GRID_CACHE_MAX: usize = 1024;
+
+struct ImageCache {
+    entries: std::collections::VecDeque<(u64, (usize, usize), std::sync::Arc<Vec<Vec<f32>>>, usize)>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl ImageCache {
+    const fn with_max_bytes(max_bytes: usize) -> Self {
+        Self { entries: std::collections::VecDeque::new(), bytes: 0, max_bytes }
     }
-    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect(), hashes: kept.iter().map(|e| e.0).collect() };
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = kept;
-    Ok(input)
+
+    fn get(&mut self, key: u64) -> Option<((usize, usize), std::sync::Arc<Vec<Vec<f32>>>)> {
+        let i = self.entries.iter().position(|e| e.0 == key)?;
+        let e = self.entries.remove(i).unwrap();
+        let out = (e.1, std::sync::Arc::clone(&e.2));
+        self.entries.push_front(e);
+        Some(out)
+    }
+
+    fn insert(&mut self, key: u64, grid: (usize, usize), feats: std::sync::Arc<Vec<Vec<f32>>>) {
+        let sz: usize = feats.iter().map(|r| r.len() * 4).sum();
+        if sz > self.max_bytes { return; }
+        if let Some(i) = self.entries.iter().position(|e| e.0 == key) {
+            self.bytes -= self.entries.remove(i).unwrap().3;
+        }
+        self.bytes += sz;
+        self.entries.push_front((key, grid, feats, sz));
+        while self.bytes > self.max_bytes {
+            if let Some(old) = self.entries.pop_back() { self.bytes -= old.3; } else { break; }
+        }
+    }
+}
+
+static IMAGE_CACHE: std::sync::Mutex<ImageCache> = std::sync::Mutex::new(ImageCache::with_max_bytes(IMAGE_CACHE_MAX_BYTES));
+static GRID_CACHE: std::sync::Mutex<std::collections::VecDeque<(u64, (usize, usize))>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn image_key(mmproj: &Path, src: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (mmproj, src).hash(&mut h);
+    h.finish()
+}
+
+fn cache_grid(key: u64, grid: (usize, usize)) {
+    let mut g = GRID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = g.iter().position(|e| e.0 == key) { g.remove(i); }
+    g.push_front((key, grid));
+    while g.len() > GRID_CACHE_MAX { g.pop_back(); }
+}
+
+/// Compute the merged token grid `(nx, ny)` and cache hash for every image without running the vision encoder.
+/// When `keep_raw` is true, each cold miss reads the source once and returns its raw bytes so encoding decodes
+/// the exact same payload without re-fetching URLs or re-reading files.
+fn image_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Result<(Vec<(usize, usize)>, Vec<u64>, Vec<Option<Vec<u8>>>)> {
+    let mut projector = None;
+    let mut grids = Vec::with_capacity(images.len());
+    let mut hashes = Vec::with_capacity(images.len());
+    let mut raw = Vec::with_capacity(images.len());
+    for src in images {
+        let key = image_key(mmproj, src);
+        hashes.push(key);
+        let hit = {
+            let mut g = GRID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = g.iter().position(|e| e.0 == key) {
+                let e = g.remove(i).unwrap();
+                g.push_front(e);
+                Some(e.1)
+            } else {
+                None
+            }
+        };
+        if let Some(grid) = hit {
+            grids.push(grid);
+            raw.push(None);
+            continue;
+        }
+        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
+        let (w, h, bytes) = if keep_raw {
+            let bytes = vision::load_bytes(src)?;
+            let (w, h) = vision::dimensions_from_bytes(&bytes)?;
+            (w, h, Some(bytes))
+        } else {
+            let (w, h) = vision::image_dimensions(src)?;
+            (w, h, None)
+        };
+        let grid = projector.count_tokens(w, h)?;
+        cache_grid(key, grid);
+        grids.push(grid);
+        raw.push(bytes);
+    }
+    Ok((grids, hashes, raw))
+}
+
+/// Encode only the images marked `needed` that are not already in `IMAGE_CACHE`, calling `reserve_vram` once with
+/// the peak VRAM required (when GPU vision is enabled) so `--vram-margin 0` can still run on the GPU.
+fn encode_images_for<F>(
+    mmproj: &Path,
+    images: &[String],
+    grids: &[(usize, usize)],
+    hashes: &[u64],
+    raw: &[Option<Vec<u8>>],
+    needed: &[bool],
+    reserve_vram: F,
+) -> anyhow::Result<Vec<Vec<Vec<f32>>>>
+where
+    F: FnOnce(usize, &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>,
+{
+    let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); images.len()];
+    let mut missing: Vec<usize> = Vec::new();
+    {
+        let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, &key) in hashes.iter().enumerate() {
+            if !needed[i] { continue; }
+            if let Some((grid, feats)) = cache.get(key) {
+                anyhow::ensure!(grid == grids[i] && feats.len() == grids[i].0 * grids[i].1,
+                    "cached image grid {}x{} does not match prompt grid {}x{}", grid.0, grid.1, grids[i].0, grids[i].1);
+                out[i] = (*feats).clone();
+            } else {
+                missing.push(i);
+            }
+        }
+    }
+    if missing.is_empty() { return Ok(out); }
+    // Deduplicate missing images by cache key so repeated images in one prompt are encoded once.
+    let mut unique: Vec<usize> = Vec::new();
+    for &i in &missing {
+        if !unique.iter().any(|&j| hashes[j] == hashes[i]) { unique.push(i); }
+    }
+    let projector = VisionProjector::open(mmproj)?;
+    let vram_need = if vision::gpu_enabled() {
+        unique.iter().map(|&i| projector.vram_bytes(grids[i].0, grids[i].1)).max().unwrap_or(0)
+    } else {
+        0
+    };
+    let mut encoded: Vec<(u64, (usize, usize), std::sync::Arc<Vec<Vec<f32>>>)> = Vec::with_capacity(unique.len());
+    reserve_vram(vram_need, &mut || {
+        for &i in &unique {
+            let img = match raw.get(i).and_then(|b| b.as_deref()) {
+                Some(bytes) => vision::decode_bytes(bytes)?,
+                None => vision::load_image(&images[i])?,
+            };
+            let t0 = Instant::now();
+            let (feats, nx, ny) = vision::encode_image(&projector, &img)?;
+            anyhow::ensure!((nx, ny) == grids[i] && feats.len() == grids[i].0 * grids[i].1,
+                "image changed between size check and encode ({}x{} vs {}x{})", nx, ny, grids[i].0, grids[i].1);
+            say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
+            encoded.push((hashes[i], (nx, ny), std::sync::Arc::new(feats)));
+        }
+        Ok(())
+    })?;
+    {
+        let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for &(key, grid, ref feats) in &encoded {
+            cache.insert(key, grid, std::sync::Arc::clone(feats));
+            cache_grid(key, grid);
+        }
+    }
+    for i in missing {
+        let key = hashes[i];
+        if let Some((_, _, feats)) = encoded.iter().find(|e| e.0 == key) {
+            out[i] = (**feats).clone();
+        }
+    }
+    Ok(out)
+}
+
+/// Decode and encode every `--image` with the projector at `mmproj`. Encodings are kept in a bounded LRU cache.
+fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
+    let (grids, hashes, raw) = image_grids(mmproj, images, true)?;
+    let needed = vec![true; images.len()];
+    let embeddings = encode_images_for(mmproj, images, &grids, &hashes, &raw, &needed, |_, f| f())?;
+    Ok(ImageInput { grids, embeddings, hashes })
 }
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
@@ -3709,6 +3911,30 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     space
 }
 
+/// Whether trial `t`'s MTP depth is backed by its measurement. Drafts only speed decode, so a depth must beat the
+/// decode of every measured lower depth (0 included: the baseline) by `calibrate::MIN_GAIN`. Otherwise prefill
+/// noise or a near tie picks a depth whose drafts do not pay for themselves (mtp 2 almost won with decode 9.7 tok/s
+/// against 12.2 without drafts, on a higher prefill reading).
+fn mtp_supported(t: &calibrate::Trial, trials: &[calibrate::Trial]) -> bool {
+    let depth = |t: &calibrate::Trial| t.knobs.i("mtp").unwrap_or(0);
+    let decode = |t: &calibrate::Trial| {
+        let v: Vec<f64> = t.measurements.iter().filter(|m| m.valid()).map(|m| m.decode_tok_s).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    };
+    let d = depth(t);
+    if d == 0 { return true; }
+    let Some(own) = decode(t) else { return false };
+    trials.iter().filter(|u| u.error.is_none() && u.workloads == t.workloads && depth(u) < d)
+        .filter_map(decode).all(|lower| own >= calibrate::MIN_GAIN * lower)
+}
+
+/// The best full-matrix trial whose MTP depth its measurement backs; the search's own best when it is backed.
+fn backed_best(result: &calibrate::SearchResult) -> Option<calibrate::Trial> {
+    if mtp_supported(&result.best, &result.trials) { return None; }
+    result.trials.iter().filter(|t| t.error.is_none() && t.workloads == result.best.workloads && mtp_supported(t, &result.trials))
+        .max_by(|a, b| a.score.total_cmp(&b.score)).cloned()
+}
+
 /// A prompt plus its reply must fit the context the measurement will run at; the old calibrate checked this and the
 /// diagnostic is much more useful than a run of failed samples ending in "no successful measurement".
 fn check_workload_ctx(s: &CalibSettings) -> anyhow::Result<()> {
@@ -3917,8 +4143,12 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     }
     let cfg = SearchConfig { samples: s.samples, coarse: (s.samples / 3).min(8), starts: 3, patience: 2, seed: s.seed,
                              deadline: (s.minutes > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(s.minutes * 60)) };
-    let result = calibrate::search(&space, &workloads, &cfg, &Objective::balanced(), &base_knobs, baseline, &mut measure)?;
+    let mut result = calibrate::search(&space, &workloads, &cfg, &Objective::balanced(), &base_knobs, baseline, &mut measure)?;
     anyhow::ensure!(result.best.error.is_none(), "no successful measurement; calibration not written");
+    if let Some(b) = backed_best(&result) {
+        say!("{}: its decode does not beat fewer drafts, taking {} instead", result.best.knobs.label(), b.knobs.label());
+        result.best = b;
+    }
     // The baseline competes at score calibrate::MIN_GAIN, so this only happens when the baseline measurement itself failed. Never
     // write a setting that cannot be shown to beat the defaults.
     if result.best.score < 1.0 {
@@ -4066,6 +4296,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
+    let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
     let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
     let (mut saw_close, mut tail) = (false, String::new());
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
@@ -4081,7 +4312,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 toks
             }
             Runner::Gpu(g) if free && mtp => {
-                let (toks, nx, rw) = g.spec_step(next, row, smp)?;
+                // No drafts past the token limit: the state kept for the next turn ends where the reply does.
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                let k = std::mem::replace(&mut g.k, cap);
+                let r = g.spec_step(next, row, smp);
+                g.k = k;
+                let (toks, nx, rw) = r?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
@@ -4097,6 +4333,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
+        fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
             Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
@@ -4132,7 +4369,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 if let Some(c) = smp.limit.as_mut() { for &ct in &close_ids { if !c.waiting() { break; } c.accept(ct); } }
                 ahead = None;
                 match r {
-                    Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; }
+                    Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
                     Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
@@ -4153,6 +4390,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
         let _ = ng.save_dynamic();
     }
+    if let Runner::Gpu(g) = r { g.keep_reply(&fed, row)?; }
     Ok((out, stopped))
 }
 
@@ -4574,7 +4812,7 @@ impl Sched {
         // (BF16), and from 5 rows step_rows needs two forwards.
         let min = std::env::var("STRATA_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if g.is_moe() { 16 } else { 4 });
         let big = g.batch_cap() > 0 && self.steps.len() >= min;
-        let cap = if big { g.batch_cap() } else { rusting_strata::gpu_model::STEP_ROWS };
+        let cap = if big { g.batch_cap() } else { rusting_strata::gpu_model::step_rows_max() };
         let batch: Vec<_> = self.steps.drain(..self.steps.len().min(cap)).collect();
         self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
         // ponytail: a slot that holds an image prompt (RoPE offset from its KV rows) steps alone; give the batched
@@ -4591,8 +4829,8 @@ impl Sched {
         // The batched forwards read the current slot's RoPE offset: make an unshifted slot current.
         g.use_slot(batch[0].0);
         let big = big && batch.len() >= min;
-        if !big && batch.len() > rusting_strata::gpu_model::STEP_ROWS {
-            self.steps.extend(batch.drain(rusting_strata::gpu_model::STEP_ROWS..));
+        if !big && batch.len() > rusting_strata::gpu_model::step_rows_max() {
+            self.steps.extend(batch.drain(rusting_strata::gpu_model::step_rows_max()..));
             self.since = Some(Instant::now() - Self::GATHER);
         }
         let rows: Vec<_> = batch.iter().map(|b| (b.0, b.1, b.2)).collect();
@@ -5312,7 +5550,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
                     let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                    let input = load_images(mmproj, &images)?;
+                    let (grids, hashes, _) = image_grids(mmproj, &images, false)?;
+                    let input = ImageInput { grids, embeddings: vec![], hashes };
                     build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
                 })
             });
@@ -5400,17 +5639,26 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
             let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
-                let image_input = if images.is_empty() { None } else {
-                    let mmproj = e.mmproj_for(&l.path);
-                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                    Some(load_images(mmproj, &images)?)
-                };
-                let vision_prompt = match &image_input {
-                    Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
-                    None => None,
-                };
-                let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
-                Ok((image_input, vision_prompt, ids))
+                if images.is_empty() {
+                    return Ok((None, None, tok.encode(&prompt)?));
+                }
+                let mmproj = e.mmproj_for(&l.path);
+                let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                let (grids, hashes, raw) = image_grids(mmproj, &images, true)?;
+                let grid_only = ImageInput { grids: grids.clone(), embeddings: vec![], hashes: hashes.clone() };
+                let p = build_image_prompt(tok, &grid_only, &images, &prompt)?;
+                // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
+                let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
+                let first = ImageInput { grids: grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
+                let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
+                    .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
+                // Skip encoding images whose token spans are already in the KV prefix cache.
+                let cached_prefix = r.cached_image_prefix(&p.cache_keys(&hashes), keep);
+                let needed: Vec<bool> = p.images.iter().map(|s| s.start + s.n_tokens() > cached_prefix).collect();
+                let embeddings = encode_images_for(mmproj, &images, &grids, &hashes, &raw, &needed, |need, f| r.with_vram_room(need, f))?;
+                let ids = p.ids.clone();
+                Ok((Some(ImageInput { grids, embeddings, hashes }), Some((p, keep)), ids))
             })() {
                 Ok(x) => x,
                 Err(err) => {
@@ -5486,15 +5734,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
-                    Some(p) => {
-                        // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
+                    Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
-                        let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
-                        let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
-                        let first = ImageInput { grids: input.grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
-                        let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
-                            .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
-                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, keep, &mut _live)?;
+                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
                     None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system, &mut _live)?,
@@ -5932,6 +6174,44 @@ mod flag_tests {
         std::fs::create_dir_all(d.join("cpufreq")).unwrap();
         assert_eq!(cpu_topology_groups(&d), 2);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// One `GetLogicalProcessorInformationEx` record per core, each as long as its size field says.
+    #[test]
+    fn info_records_follow_their_sizes() {
+        let rec = |size: u32| { let mut r = vec![0u8; size as usize]; r[4..8].copy_from_slice(&size.to_ne_bytes()); r };
+        let buf: Vec<u8> = [48, 48, 80, 48].into_iter().flat_map(rec).collect();
+        assert_eq!(super::count_info_records(&buf), 4);
+        assert_eq!(super::count_info_records(&buf[..100]), 2);  // the third header is cut off
+        assert_eq!(super::count_info_records(&[]), 0);
+        assert_eq!(super::count_info_records(&[0; 16]), 0);  // a zero size ends the walk
+    }
+
+    /// An MTP depth wins only when its decode beats every lower depth measured; a prefill swing cannot carry it.
+    #[test]
+    fn calibrate_keeps_mtp_depths_the_decode_backs() {
+        use rusting_strata::calibrate::{Knobs, Measurement, SearchResult, Trial};
+        let t = |mtp: f64, prefill: f64, decode: f64, score: f64| {
+            let mut k = Knobs::default();
+            k.set("chunk", 4096.0); k.set("mtp", mtp); k.set("short", 32.0);
+            Trial { knobs: k, measurements: vec![Measurement { prefill_tok_s: prefill, decode_tok_s: decode, ..Default::default() }],
+                    score, error: None, elapsed_ms: 0, workloads: 1 }
+        };
+        // The 1.5.1 run of the issue: baseline 181/12.2, mtp 2 at 236/9.7 scored above it on prefill alone.
+        let base = t(0.0, 181.0, 12.2, 1.02);
+        let trials = vec![base.clone(), t(1.0, 239.0, 8.5, 0.959), t(4.0, 236.0, 8.7, 0.963), t(2.0, 236.0, 9.7, 1.03)];
+        let result = |best: &Trial| SearchResult { best: best.clone(), baseline: vec![], trials: trials.clone(), samples_used: 3,
+                                                    stop_reason: "converged".into(), elapsed_ms: 0, seed: 1 };
+        assert!(!super::mtp_supported(&trials[3], &trials));
+        assert_eq!(super::backed_best(&result(&trials[3])).unwrap().knobs, base.knobs);
+        // Depth 4 must also beat depth 1, not only the baseline.
+        let mut more = trials.clone();
+        more.push(t(1.0, 180.0, 20.0, 1.2));
+        assert!(super::mtp_supported(&more[4], &more));
+        assert!(!super::mtp_supported(&t(4.0, 180.0, 19.0, 1.3), &more));
+        assert!(super::mtp_supported(&t(4.0, 180.0, 21.0, 1.3), &more));
+        // A backed winner stays.
+        assert!(super::backed_best(&result(&base)).is_none());
     }
 
     #[test]
@@ -6733,5 +7013,27 @@ mod effort_levels_tests {
         assert_eq!(e("raon1", Template::Xml, Some(names(&["low", "medium", "high"]))), ["none", "low", "medium", "high"]);
         assert_eq!(e("raon1", Template::Xml, Some(names(&["none", "brief", "none"]))), ["none", "brief"]);
         assert_eq!(e("raon1", Template::Xml, None), ["none", "high"]);
+    }
+
+    #[test]
+    fn image_cache_lru_keeps_multiple_contexts_and_evicts_oldest() {
+        // Budget of 32 bytes = two 16-byte (4-f32) entries.
+        let mut c = ImageCache::with_max_bytes(32);
+        let make = |n: usize, v: f32| std::sync::Arc::new(vec![vec![v; n]]);
+        c.insert(1, (2, 2), make(4, 1.0));
+        c.insert(2, (3, 3), make(4, 2.0));
+        // Accessing key 1 promotes it to MRU (and does not consume it).
+        assert_eq!(c.get(1).unwrap().0, (2, 2));
+        assert_eq!(c.get(1).unwrap().1[0][0], 1.0);
+        // Inserting key 3 evicts the LRU entry (key 2), keeping key 1 and key 3.
+        c.insert(3, (4, 4), make(4, 3.0));
+        assert!(c.get(2).is_none());
+        assert_eq!(c.get(1).unwrap().0, (2, 2));
+        assert_eq!(c.get(3).unwrap().0, (4, 4));
+        // An entry larger than the cache budget is skipped and does not evict existing entries.
+        c.insert(4, (8, 8), make(16, 4.0));
+        assert!(c.get(4).is_none());
+        assert_eq!(c.get(1).unwrap().0, (2, 2));
+        assert_eq!(c.get(3).unwrap().0, (4, 4));
     }
 }
