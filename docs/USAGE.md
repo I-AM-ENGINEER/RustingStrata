@@ -66,13 +66,18 @@ Empty sampler fields in the settings leave the server's flags in effect. `#selft
 checks.
 
 The models tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device` and
-`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. `--threads`
-is not there: the thread pool is made once, at the first load. For a GPU model with no calibration file the page
-offers "calibrate".
+`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. CPU threads
+(`--threads`) set there give that load a thread pool of its own; 0 takes the server's back. For a GPU model with
+no calibration file the page offers "calibrate".
+
+The image projector (`--mmproj`) and the n-gram table (`--ple`) are set there too, by full path, and they belong to
+the model that loads with them: another model keeps its own. Empty takes the default back (the flag, else a file next
+to the model); `none` loads no projector.
 
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
 `"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` as a string such as
-`"0,1"`, `auto_unload` in seconds (0 for never), `status_interval`, `pretty` and `graph`.
+`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
+`pretty` and `graph`.
 
 ### Tools (MCP)
 
@@ -204,6 +209,53 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 - The head size must be a multiple of 32. `--llama-numerics` needs the f16 cache.
 - Vulkan takes `f16`, `q8`, `q4` and `q2`, the same type for K and V.
 - Give `calibrate` the `--kv`, `--k` and `--v` of the runs that will use the result.
+- A model with experts keeps `--ctx` of K/V for its one slot: the expert slots take the VRAM a cache that started
+  small would grow into. `STRATA_KV_GROW_MOE=1` starts it at 512 positions and doubles it when needed, and the expert
+  slots get the difference. Qwen3.8-Flash-Next (q8, `--vram-margin 3000`, one slot) then decodes 37.7/35.2/44.7
+  instead of 35.8/33.7/42.3 tok/s at 8K/32K/64K, with 144 to 1300 more experts resident.
+- `STRATA_KV_WINDOW=1`: a cache that cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions
+  (rounded up to 128) as a sliding window and drops the older rows, instead of failing with "no VRAM to grow a slot's
+  KV cache". A line says where the window starts. Greedy output equals a full cache attending through the same window.
+  The window drops BOS and the system prompt once it passes them, so it is off by default. With `--mtp`, and for a QSA
+  model on Vulkan, the error stays.
+
+#### KV cache in host RAM
+
+`STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
+holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
+Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA only: the other
+backends ignore the variable and keep the cache in VRAM.
+
+- The cache is pinned memory that the GPU maps, so the page cache cannot reclaim it: 1.4 GB for 262K tokens of `q4`
+  on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
+  whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
+  instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
+- It asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about 30% in
+  TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` error.
+- A dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the count), and reads its
+  whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8` or `q4`; with `q2`, a
+  turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead.
+- A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
+  to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
+  whole cache over PCIe.
+- Prefill copies a layer's cache into a VRAM pair the size of one layer's K and V caches and runs the usual kernel on
+  it. Without VRAM for the pair the load says so and prefill reads the cache over PCIe, as with `STRATA_HA_NO_STAGE=1`.
+
+GTX 1660 SUPER (6 GB) at a 1300 MHz clock lock, Ryzen 7 5700X with 32 GB of DDR4-3000, one slot, `--ctx 262144 --kv
+q4`, `STRATA_HA_THREADS` unset (16 threads). Decode after a short prompt and after a 28K-token one, and the prefill of
+that prompt, in tok/s:
+
+| Model | Setting | Experts in VRAM | Decode | Decode at 28K | Prefill |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B UD-IQ2_XXS | cache in VRAM | 333 | 37.6 | 34.3 | 315 |
+| | `STRATA_KV_HOST=all` | 1825 | 42.7 | 38.1 | 321 |
+| | `STRATA_KV_HOST=all --chunk 2048` | 2453 | 44.3 | 40.0 | 311 |
+| Qwen3.6-35B-A3B UD-Q2_K_XL | cache in VRAM | 1693 | 53.1 | 39.8 | 373 |
+| | `STRATA_KV_HOST=all` | 3019 | 48.6 | 17.9 | 372 |
+
+The third row also sets `--chunk 2048`, which halves Qwen4's prefill buffers (1141 to 611 MB): that VRAM holds the
+extra experts. Qwen4's sparse attention gains at every depth. Qwen3.6's dense attention loses 8% after a short prompt
+and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention layers every token.
 
 ### Sampling
 
@@ -285,6 +337,7 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | `--api-key KEY` | none | The admin key: `Authorization: Bearer KEY` on every request. |
 | `--parallel N` | 1 | Requests answered at once (GPU). See [Parallel requests](#parallel-requests). |
 | `--max-tokens N` | what the context leaves | Most reply tokens a request may ask for, and the default. |
+| `--max-body MIB` | 8 | Largest HTTP request body in MiB (saved chats and sandbox files keep at least 256 / 48 MiB). |
 | `--auto-unload SECONDS` | never | Frees the model after this time without a chat request. |
 | `--alias NAME` | the file name | Model name in `/v1/models` and in the replies. |
 | `--no-webui` | off | Serves only the API. `/` answers `404`. |
@@ -358,7 +411,14 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
 | `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
 | `POST /api/load` | See [Chat page](#chat-page). |
+| `POST /api/unload` | Frees the model, as `--auto-unload` does. Also `/models/unload` as llama-server. See below. |
 | `GET /health` | See [HOSTING.md](HOSTING.md). |
+
+`POST /api/unload` needs the admin key. The body is empty, `{}`, or llama-server's `{"model": "name"}` (the name
+is not checked: one model is loaded at a time). A server with a key also takes a form post. A server without keys
+takes only JSON, so another web page cannot send it from the browser. Requests already running finish first. The
+reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":true,"model":"<name>"}`, with
+`"model":null` when no model was loaded. The next chat request loads the model again, also without `--auto-unload`.
 
 ### Request fields
 
@@ -424,7 +484,8 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 
 - MTP drafts are off with `--parallel`. `--parallel` is lowered to the slots that fit in VRAM.
 - For a model without experts each slot's KV cache starts at 512 tokens and doubles when needed, up to `--ctx`. A
-  request whose cache cannot grow for lack of VRAM fails alone.
+  request whose cache cannot grow for lack of VRAM fails alone, or with `STRATA_KV_WINDOW=1` keeps a sliding window
+  (see [K/V cache](#kv-cache)).
 - From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
   load can then differ at near-ties from the same request run alone.
 - An image request (`--mmproj`) takes a slot too. See [VISION.md](VISION.md).
@@ -533,7 +594,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 
 | Variable | What it does |
 |---|---|
-| `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. |
+| `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) the long-context kernel there runs one head per workgroup; setting this variable turns that off. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
@@ -548,6 +609,11 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
+| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA only. See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
+| `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
+| `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
+| `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
 | `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
 | `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |

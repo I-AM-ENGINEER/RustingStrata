@@ -8,6 +8,17 @@ use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
 use crate::expert_cache::{ExpertCache, MATS};
 use crate::model::Model;
 use crate::weights::Prefetch;
+use super::pf_prof::{self, Pp};
+
+/// What one part of a pipelined prefill hands the next: the chunk's `n` hidden-row values in `buf` (pinned, reused)
+/// or else in `xs`, and the PLE input.
+#[derive(Default)]
+pub(super) struct HandOut {
+    buf: Option<Box<dyn crate::backend::SharedHost>>,
+    xs: Vec<f32>,
+    pe: Vec<f32>,
+    n: usize,
+}
 
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds STAGE_GROUPS groups.
 const STAGE: usize = 16;
@@ -293,16 +304,22 @@ impl GpuModel<'_> {
         self.pf_grow(tokens.len())?;
         let chunk = self.pf.as_ref().map_or(chunk, |p| p.chunk);
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
-        self.kv_need(self.cur, self.pos + tokens.len())?;
+        // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
+        self.kv_reserve(self.pos + tokens.len())?;
         // STRATA_PF_ADAPT=N: place the hot experts after every N-th chunk of a long prompt, not only after all of it,
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
-        for (i, ch) in tokens.chunks(chunk).enumerate() {
-            if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
-            self.prefill_chunk(ch, None, None)?;
-            crate::term::prefilled(ch.len());
-            if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
+        if self.pipe_ok(every, nchunks) {
+            self.prefill_pipelined(tokens, chunk)?;
+        } else {
+            for (i, ch) in tokens.chunks(chunk).enumerate() {
+                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                self.kv_room(ch.len())?;
+                self.prefill_chunk(ch, None, None)?;
+                crate::term::prefilled(ch.len());
+                if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
+            }
         }
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
@@ -320,13 +337,133 @@ impl GpuModel<'_> {
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
+    /// Whether `prefill_with` may pipeline this prompt over the parts of a `--device` split: one request
+    /// (`--parallel 1`, so `between` has no other slot to decode), a text prompt of two or more chunks, no
+    /// `STRATA_PF_ADAPT`, no DFlash draft. `STRATA_PF_PIPE=0` turns it off.
+    fn pipe_ok(&self, every: usize, nchunks: usize) -> bool {
+        self.next.is_some() && nchunks > 1 && every == 0 && self.slots() == 1 && self.pf_mrope.is_none()
+            && self.parts().all(|p| p.dflash.is_none() && p.pf.is_some())
+            && std::env::var("STRATA_PF_PIPE").map_or(true, |v| v != "0")
+    }
+
+    /// Pipelined prefill over a `--device` split: each part runs on its own thread, and a part starts chunk k + 1
+    /// as soon as it has handed chunk k to the next part, so the devices compute different chunks at the same time
+    /// instead of taking turns. Each part reads only its own layers' state (KV, recurrent state) from the chunks
+    /// before, and it takes the chunks in order, so the result is the same as the sequential loop's.
+    fn prefill_pipelined(&mut self, tokens: &[u32], chunk: usize) -> anyhow::Result<()> {
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+        type Hand = (usize, HandOut);
+        type Pool = Box<dyn crate::backend::SharedHost>;
+        // Detach the parts after this one, so that each can be lent to its own thread; reattached below.
+        let ro = self.rope_offset;
+        let mut rest: Vec<Box<Self>> = Vec::new();
+        let mut nx = self.next.take();
+        while let Some(mut b) = nx { nx = b.next.take(); b.rope_offset = ro; rest.push(b); }
+        let n = rest.len();
+        // Two pinned hand-off buffers per hop, kept on the receiving part and reused (`STRATA_PF_PINNED=0`: Vecs).
+        // A sender takes a free one from the hop's return channel, the receiver gives it back once its upload is done.
+        let cap = self.pf.as_ref().unwrap().chunk * self.m.cfg.hc_n.max(1) * self.m.cfg.n_embd;
+        let pinned = std::env::var("STRATA_PF_PINNED").map_or(true, |v| v != "0");
+        let mut pools: Vec<(Option<SyncSender<Pool>>, Option<Receiver<Pool>>)> = Vec::with_capacity(n);
+        for part in rest.iter_mut() {
+            // A failed allocation falls back to Vecs for this hop: an early return here would lose the detached parts.
+            while pinned && part.hand.len() < 2 {
+                let Ok(Some(b)) = part.gpu.alloc_shared_host(cap) else { break };
+                part.hand.push(b);
+            }
+            if part.hand.is_empty() { pools.push((None, None)); continue; }
+            let (rtx, rrx) = sync_channel::<Pool>(part.hand.len());
+            for b in part.hand.drain(..) { rtx.send(b).expect("hand-off pool"); }
+            pools.push((Some(rtx), Some(rrx)));
+        }
+        // A sender: run the chunk, waiting first for a free buffer of the hop after it (when it has a pool).
+        fn send_chunk<P: FnOnce(&mut HandOut) -> anyhow::Result<()>>(run: P, ci: usize, free: Option<&Receiver<Pool>>, tx: &SyncSender<Hand>)
+                                                                     -> anyhow::Result<bool> {
+            let tw = std::time::Instant::now();
+            let mut out = HandOut { buf: free.and_then(|r| r.recv().ok()), ..Default::default() };
+            pf_prof::add_wait(0.0, tw.elapsed().as_secs_f64());
+            run(&mut out)?;
+            let tw = std::time::Instant::now();
+            let ok = tx.send((ci, out)).is_ok();
+            pf_prof::add_wait(0.0, tw.elapsed().as_secs_f64());
+            Ok(ok)
+        }
+        let mut leftovers: Vec<(usize, Receiver<Pool>)> = Vec::new();
+        // A panic on this (the head's) thread must not skip the reattachment below: the server catches a request's
+        // panic and keeps the model, which would be left without its later parts.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| std::thread::scope(|sc| -> anyhow::Result<()> {
+            let (mut txs, mut rxs) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            for _ in 0..n { let (tx, rx) = sync_channel::<Hand>(1); txs.push(Some(tx)); rxs.push(Some(rx)); }
+            let head_tx = txs[0].take().unwrap();
+            let mut frees: Vec<Option<Receiver<Pool>>> = pools.iter_mut().map(|p| p.1.take()).collect();
+            let head_free = frees[0].take();
+            let mut handles = Vec::with_capacity(n);
+            for (i, part) in rest.iter_mut().enumerate() {
+                let rx = rxs[i].take().unwrap();
+                let tx = txs.get_mut(i + 1).and_then(Option::take);
+                let back = pools[i].0.take();
+                let free = frees.get_mut(i + 1).and_then(Option::take);
+                handles.push(sc.spawn(move || -> anyhow::Result<Option<(usize, Receiver<Pool>)>> {
+                    let mut rx = rx.into_iter();
+                    loop {
+                        let tw = std::time::Instant::now();
+                        let Some((ci, mut hin)) = rx.next() else { break };
+                        pf_prof::add_wait(tw.elapsed().as_secs_f64(), 0.0);
+                        let ch = &tokens[ci * chunk..((ci + 1) * chunk).min(tokens.len())];
+                        let pe = std::mem::take(&mut hin.pe);
+                        let nrow = hin.n;
+                        let xs: &[f32] = match hin.buf.as_mut() { Some(b) => &b.f32s()[..nrow], None => &hin.xs };
+                        let go = match &tx {
+                            Some(tx) => send_chunk(|out| part.prefill_chunk_to(ch, Some((xs, &pe)), None, Some(out)), ci, free.as_ref(), tx)?,
+                            None => {
+                                part.prefill_chunk_to(ch, Some((xs, &pe)), None, None)?;
+                                // The upload from the buffer is asynchronous: done before the buffer goes back.
+                                if hin.buf.is_some() { part.gpu.sync()?; }
+                                crate::term::prefilled(ch.len());
+                                true
+                            }
+                        };
+                        // A part with a next part ends `prefill_chunk_to` with a blocking `dtoh` on the stream that ran
+                        // the upload, so that upload is done here too; only the last part needed the `sync` above.
+                        if let (Some(b), Some(back)) = (hin.buf.take(), &back) { let _ = back.send(b); }
+                        if !go { break; }
+                    }
+                    Ok(free.map(|f| (i + 1, f)))
+                }));
+            }
+            let mut r = Ok(());
+            for (ci, ch) in tokens.chunks(chunk).enumerate() {
+                match send_chunk(|out| self.prefill_chunk_to(ch, None, None, Some(out)), ci, head_free.as_ref(), &head_tx) {
+                    Err(e) => { r = Err(e); break; }
+                    Ok(false) => break,
+                    Ok(true) => {}
+                }
+            }
+            drop(head_tx);
+            if let Some(f) = head_free { leftovers.push((0, f)); }
+            for h in handles {
+                match h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("prefill pipeline: a device thread panicked"))) {
+                    Ok(f) => leftovers.extend(f),
+                    Err(e) => if r.is_ok() { r = Err(e) },
+                }
+            }
+            r
+        })));
+        // Every buffer is back in its hop's return channel (or lost with an error, then allocated again next time).
+        for (i, rrx) in leftovers { rest[i].hand.extend(rrx.try_iter()); }
+        let mut acc = None;
+        for mut b in rest.into_iter().rev() { b.next = acc; acc = Some(b); }
+        self.next = acc;
+        res.unwrap_or_else(|p| std::panic::resume_unwind(p))
+    }
+
     /// Image rows of a prompt in one batched forward, up to a chunk. Returns how many rows it ran: 0 when this model
     /// has no batched prefill for them, and never `ids`' last row (the caller takes that row's logits from
     /// `step_embed`).
     pub(super) fn prefill_image_rows(&mut self, embs: &[Vec<f32>], pos: &[[i32; 4]], ids: &[u32]) -> anyhow::Result<usize> {
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
-        if c.mrope_sections.is_none() || self.qsa.is_some() || self.ple_ring.is_some() { return Ok(0); }
+        if c.mrope_sections.is_none() { return Ok(0); }
         let n = embs.len().min(chunk).min(pos.len().saturating_sub(1));
         if n < 2 { return Ok(0); }
         let segs = crate::backend::mrope_segments(&pos[..n]);
@@ -334,8 +471,13 @@ impl GpuModel<'_> {
         anyhow::ensure!(self.pos + n <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         self.kv_need(self.cur, self.pos + n)?;
         let emb: Vec<f32> = embs[..n].iter().flat_map(|x| x.repeat(c.hc_n.max(1))).collect();
+        let pe: Vec<f32> = if self.ple_ring.is_some() {
+            ids[..n].iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect()
+        } else {
+            vec![]
+        };
         self.pf_mrope = Some((segs, first));
-        let r = self.prefill_chunk(&ids[..n], Some((&emb, &[])), None);
+        let r = self.prefill_chunk(&ids[..n], Some((&emb, &pe)), None);
         self.pf_mrope = None;
         r?;
         crate::term::prefilled(n);
@@ -424,6 +566,8 @@ impl GpuModel<'_> {
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
+        // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
+        if self.windowed(self.cur) { self.reset()?; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
@@ -556,6 +700,14 @@ impl GpuModel<'_> {
     /// slot, and the attention splits. Row r runs at the position in `Batch::step` on its own slot's state, the KV
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
+        self.prefill_chunk_to(toks, input, rows, None)
+    }
+
+    /// `prefill_chunk` on this part only. With `out`, the hidden rows and PLE input this part leaves for the next
+    /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
+    fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
+                        out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
@@ -564,13 +716,23 @@ impl GpuModel<'_> {
         // Missed experts are read from the mapped weights in the order the staging copies take them.
         let pre = (self.cache.is_some() && !(crate::weights::fits_ram() && crate::weights::preloaded())).then(Prefetch::start);
         let anon = pre.as_ref().map(|_| self.m.w.g.anon_spans()).unwrap_or_default();
+        let tl1 = std::time::Instant::now();
         let owned: (Vec<f32>, Vec<f32>);
         let (emb, pe): (&[f32], &[f32]) = match input {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
                 let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
-                owned = (toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect(), pe);
+                // Rows dequantized (and un-rotated) on the rayon pool: one thread took ~300 ms a 4096-token chunk on
+                // the head part, outside its GPU work, and set the whole pipeline's pace.
+                use rayon::prelude::*;
+                let (m, ne) = (&self.m, self.m.cfg.n_embd);
+                let mut e = vec![0f32; toks.len() * ne * hcn];
+                e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
+                    let x = m.embed(tk);
+                    for h in o.chunks_mut(ne) { h.copy_from_slice(&x); }
+                });
+                owned = (e, pe);
                 (&owned.0, &owned.1)
             }
         };
@@ -578,13 +740,18 @@ impl GpuModel<'_> {
         let pf = self.pf.as_ref().unwrap();
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
         let d = c.hc_n.max(1) * ne;
+        let tl2 = std::time::Instant::now();
+        let mut pp = Pp::new(&**g)?;
+        pf_prof::lead((tl1 - tl0).as_secs_f64(), (tl2 - tl1).as_secs_f64());
+        let pos0 = self.pos;
         g.put(emb, &pf.slab, 0)?;
         if !pe.is_empty() { g.put(pe, &pf.slab, pf.lay.emb)?; }
-        g.put(&[self.pos as i32, 0], &self.step_buf, 0)?;
+        g.put(&[self.kv_row(self.pos) as i32, 0], &self.step_buf, 0)?;
         g.put(&[self.pos as i32 + self.rope_offset, 0], &self.rope_buf, 0)?;
         let mut step = self.step_buf.addr();
         let mut rope = self.rope_buf.addr();
         if rows.is_some() { step = self.bt.as_ref().unwrap().step.addr(); }
+        pp.mark(&**g, pf_prof::IN)?;
         let base = pf.slab.addr();
         let at = |o: usize| base + 4 * o as u64;
         let l = &pf.lay;
@@ -595,12 +762,22 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
+        // The QSA rows of this chunk are cell lists and the gather kernel attends them, from `QSA_GATHER_MIN` prompt
+        // positions on (a shorter prompt is faster on the tile sweep). `STRATA_QSA_GATHER=N` moves the threshold and
+        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument. A backend without
+        // a gather launch (Vulkan, CUDA) keeps the sweep at every depth, as with `STRATA_QSA_GATHER=0`.
+        let gather = self.gpu.has_qsa_gather() && match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) => false,
+            Some(n) => self.pos + t >= n,
+            None => self.pos + t >= super::QSA_GATHER_MIN,
+        } && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
-        let fill = self.mtp_synced();
+        // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
+        let fill = self.mtp_synced() && self.pf_mrope.is_none();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
-        // ponytail: the chunked prefill does not fill a hyper-connection draft head (it starts without the prompt:
-        // lower acceptance at first, same output). Fill it as one more hc layer here if that costs speed.
-        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && c.hc_n == 0);
+        // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
+        let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
+        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && !hc_step);
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
         let trace = std::env::var("STRATA_NAN_TRACE").is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
@@ -691,7 +868,35 @@ impl GpuModel<'_> {
                     }
                 }
             }
-            if let Some(mh) = mtp.filter(|_| il == c.n_layer) {
+            if let Some(mh) = mtp.filter(|_| il == c.n_layer && c.hc_n > 0) {
+                // Hyper-connections: every stream of the stack before each token is projected on its own from
+                // [enorm(embed), hnorm(stream)] (`mtp_forward`), in place: output row r is token skip + r, whose
+                // stack is row skip + r - 1 (row 0 of `x` before the chunk when skip = 0).
+                let skip = (self.pos == 0) as usize;
+                let tm = t - skip;
+                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                g.put(&emb, &pf.slab, l.emb)?;
+                g.rms_norm(at(l.emb), ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, tm, eps)?;
+                for s in 0..c.hc_n {
+                    let so = 4 * (s * ne) as u64;
+                    let eo = at(l.a + ne);
+                    if skip == 0 {
+                        g.rms_norm(self.x.addr() + so, d, mh.hnorm.ptr + so, eo, 2 * ne, ne, 1, eps)?;
+                        g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo + 4 * (2 * ne) as u64, 2 * ne, ne, t - 1, eps)?;
+                    } else {
+                        g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo, 2 * ne, ne, tm, eps)?;
+                    }
+                    // The last stack goes to row 0 of `x` (the next chunk's first entry, and the logits) before it is
+                    // overwritten.
+                    g.dtod(&pf.slab, 4 * ((t - 1) * d + s * ne), &self.x, 4 * s * ne, 4 * ne)?;
+                    g.gemm_dense(mh.eh_proj.as_ref().unwrap(), tm, at(l.a), 2 * ne, x + so, d, 0)?;
+                }
+                t = tm;
+                g.put(&[mh.pos as i32, 0], &self.step_buf, 2)?;
+                g.put(&[mh.pos as i32 + self.rope_offset, 0], &self.rope_buf, 2)?;
+                step += 8;
+                rope += 8;
+            } else if let Some(mh) = mtp.filter(|_| il == c.n_layer) {
                 // Its entry for token i pairs the token with the hidden state before it (`mtp_run`): h gets the last
                 // hidden state of the previous chunk, then rows 0..t - 1; the first token of the sequence has none.
                 let skip = (self.pos == 0) as usize;
@@ -737,6 +942,7 @@ impl GpuModel<'_> {
                 }
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
+            pp.mark(&**g, pf_prof::PRE)?;
             if phase_on() { g.sync()?; }
             if phase_on() { PHASE_OTHER.fetch_add(ph_oth.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
             let ph_mx = std::time::Instant::now();
@@ -803,6 +1009,7 @@ impl GpuModel<'_> {
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
                     g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
+                    pp.mark(&**g, pf_prof::DELTA)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
                     // As `batch_rows` on a dense model: each row reads and extends its own slot's KV.
@@ -820,6 +1027,9 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                    // A sliding K/V window (`kv_reserve`): `step` holds rows. None opens with an MTP head, so the draft layer has none.
+                    let (kw, kd) = if il < c.n_layer { self.kv_window() } else { (0, 0) };
+                    let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
@@ -831,29 +1041,42 @@ impl GpuModel<'_> {
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
-                    let (qm, mw) = match (qsa, &self.qsa) {
+                    // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
+                    // the mask path as the default A/B side).
+                    // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask.
+                    let gather = gather && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
+                    let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
                             g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
-                            g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                            // A sliding K/V window (`kv_reserve`): `step` holds rows, so the pool's RoPE turns by row + `kd`.
+                            g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps, kd)?;
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
-                                g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
+                                self.rope_chunk(iqn, dq, t, super::QSA_H, rope)?;
+                                pp.mark(&**g, pf_prof::QSA_IDX)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                 step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
+                                    let rows = super::QSA_ROWS.min(t - r0);
+                                    if gather {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
+                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw)?;
+                                    } else {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw)?;
+                                    }
                                 }
-                                (b.mask.addr(), b.mw)
-                            } else { (0, 0) }
+                                pp.mark(&**g, pf_prof::QSA_SEL)?;
+                                if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
+                            } else { pp.mark(&**g, pf_prof::QSA_IDX)?; (0, 0, (0, 0)) }
                         }
-                        _ => (0, 0),
+                        _ => (0, 0, (0, 0)),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
                             let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
@@ -864,7 +1087,12 @@ impl GpuModel<'_> {
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
                     let ph_at = std::time::Instant::now();
-                    if rows.is_none() {
+                    if qsel.0 != 0 {
+                        // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
+                        // table, not this slot's cache, and rows never take the gather gate).
+                        g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
+                                              1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                    } else if rows.is_none() {
                         g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
                     } else {
                         g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
@@ -875,6 +1103,7 @@ impl GpuModel<'_> {
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
+                    pp.mark(&**g, pf_prof::ATTN)?;
                 }
             }
             if phase_on() { g.sync()?; phase_add(0, ph_mx.elapsed()); }
@@ -904,6 +1133,7 @@ impl GpuModel<'_> {
                 }
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
+            pp.mark(&**g, pf_prof::POST)?;
             if phase_on() { PHASE_OTHER.fetch_add(ph_mid.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); g.sync()?; }
             let ph_ff = std::time::Instant::now();
             let mut ph_t = ph_ff;
@@ -1157,16 +1387,18 @@ impl GpuModel<'_> {
                     };
                     // `beside` starts a step's copies after the GEMMs before it. They queue last, so the GEMMs need not
                     // wait for the host to stage them.
-                    // The CPU experts run on their own thread, beside the host side of the staging copies below.
+                    // The CPU experts run as a job of the current rayon pool (a `serve` load with the page's threads
+                    // has its own), beside the host side of the staging copies below.
                     let m = self.m;
                     let balance = cpu.is_some() && fixed_cpu_frac.is_none();
                     let mut timer = if balance { g.device_timer()? } else { None };
                     let start = std::time::Instant::now();
-                    let (cpu_out, gpu_time) = std::thread::scope(|sc| -> anyhow::Result<_> {
-                        let job = cpu.as_ref().map(|(pairs, hs)| sc.spawn(move || {
-                            let o = crate::cpu_moe::expert_rows(m, il, hs, pairs);
-                            (o, start.elapsed())
-                        }));
+                    let mut cpu_out = None;
+                    let gpu_time = rayon::in_place_scope(|sc| -> anyhow::Result<_> {
+                        if let Some((pairs, hs)) = cpu.as_ref() {
+                            let out = &mut cpu_out;
+                            sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
+                        }
                         let mut gate_flags = MOE_GATE_X;
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
                             g.beside(&mut || {
@@ -1192,7 +1424,7 @@ impl GpuModel<'_> {
                             g.sync()?;
                             Some(start.elapsed())
                         } else { None };
-                        Ok((job.map(|j| j.join().expect("CPU expert thread")), gpu_time))
+                        Ok(gpu_time)
                     })?;
                     if phase2() { g.sync()?; phase_add(6, ph_t.elapsed()); ph_t = std::time::Instant::now(); }
                     if let Some((o, cpu_time)) = cpu_out {
@@ -1230,6 +1462,7 @@ impl GpuModel<'_> {
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
             }
+            pp.mark(&**g, pf_prof::MOE)?;
             if phase_on() { g.sync()?; phase_add(2, ph_ff.elapsed()); if phase2() { phase_add(7, ph_t.elapsed()); } }
             let ph_post = std::time::Instant::now();
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
@@ -1291,11 +1524,22 @@ impl GpuModel<'_> {
             let pf = self.pf.as_ref().unwrap();
             let eg = self.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
             self.gpu.dtod(&pf.slab, 4 * (lh + (t - 1) * ne), &eg.cur_g, 0, 4 * ne)?;
+        } else if fill && hc_step {
+            // A hyper-connection draft head runs after the chunk, as `step_all` runs it: the first token with the
+            // stack before the chunk (row 0 of `x`), then the rest with the chunk's rows, TMAX at a time through `x`
+            // so one recorded graph serves every block. Without it the head starts with no prompt and drafts poorly.
+            if self.pos > 0 { self.mtp_run(&toks[..1], self.x.addr(), false)?; }
+            let tm = self.tmax();
+            for (off, ch) in toks[1..].chunks(tm).enumerate() {
+                self.gpu.dtod(&self.pf.as_ref().unwrap().slab, 4 * off * tm * d, &self.x, 0, 4 * ch.len() * d)?;
+                self.mtp_run(ch, self.x.addr(), false)?;
+            }
+            let pf = self.pf.as_ref().unwrap();
+            self.gpu.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?;
         } else {
             if let Some(mh) = self.mtp.as_mut().filter(|_| fill) { mh.pos += t; }
-            // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran: not with
-            // hyper-connections).
-            if !(fill && c.hc_n == 0) { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
+            // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran).
+            if !fill { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
         }
         if let (Some(pf), Some(df)) = (&self.pf, &self.dflash)
             && let Some(dff) = &pf.dflash_feat
@@ -1328,9 +1572,27 @@ impl GpuModel<'_> {
             df.pend_ctx = 0;
         }
         self.pos += toks.len();
-        let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
+        pp.mark(&*self.gpu, pf_prof::TAIL)?;
+        if let Some(o) = out {
+            let nrow = toks.len() * d;
+            let slab = &self.pf.as_ref().unwrap().slab;
+            match o.buf.as_mut() {
+                Some(b) => {
+                    let s = &mut b.f32s()[..nrow];
+                    self.gpu.dtoh(slab, 0, unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<u8>(), 4 * nrow) })?;
+                }
+                None => o.xs = self.gpu.get::<f32>(slab, 0, nrow)?,
+            }
+            (o.n, o.pe) = (nrow, pe.to_vec());
+            pp.mark(&*self.gpu, pf_prof::OUT)?;
+            pp.report(self.first, pos0, toks.len());
+            return Ok(());
+        }
+        let Some(nx) = self.next.as_deref_mut() else { pp.report(self.first, pos0, toks.len()); return Ok(()) };
         (nx.rope_offset, nx.pf_mrope) = (self.rope_offset, self.pf_mrope.clone());
         let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
+        pp.mark(&*self.gpu, pf_prof::OUT)?;
+        pp.report(self.first, pos0, toks.len());
         let r = nx.prefill_chunk(toks, Some((&xs, pe)), None);
         nx.pf_mrope = None;
         r
@@ -1350,6 +1612,8 @@ impl GpuModel<'_> {
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");
         let pos: Vec<usize> = rows.iter().enumerate().map(|(r, &(s, ..))| *self.slot_pos(s) + rows[..r].iter().filter(|x| x.0 == s).count()).collect();
         let heads: Vec<usize> = (0..t).filter(|&r| all || rows[r].2).collect();
+        // The batched forwards address K/V by position: a slot with a sliding window steps alone (`slot_shifted`).
+        anyhow::ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_batch: a slot with a sliding K/V window");
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
         // Recurrent layers or experts: the layers of `prefill_chunk` in rows mode (`Batch::dense` is the forward below).
         if self.bt.as_ref().is_some_and(|b| !b.dense) {

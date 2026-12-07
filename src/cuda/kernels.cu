@@ -1714,14 +1714,34 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 }
 #endif
 
-// sm_80+ int8 tensor-core path, and TU116/TU117 (MMA_FMA) native __dp4a path.
+// sm_80+ int8 tensor-core path, and TU116/TU117 (MMA_FMA) native __dp4a path, and RDNA3/4 (gfx11/gfx12) int8 WMMA.
 // SM: as in gemm_q (gemmis_*, the tiles of at most 32 positions, 16 x 16 outputs per warp).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || MMA_FMA
+// HIP has neither mma.sync nor CUDA's int8 tensor cores: it takes the __dp4a body or, where compat.h has the 8-bit
+// WMMA intrinsic, the GEMMI_WMMA body. Both keep the selection inside this family: a global MMA_FMA define would
+// also flip the f16 prefill attention's CUDA-core branch, whose guards exclude STRATA_HIP but whose comment then lies
+// about why.
+#if STRATA_HIP
+#define GEMMI_DP4A 1
+#else
+#define GEMMI_DP4A MMA_FMA
+#endif
+// The 8-bit WMMA (compat.h): ~3 cycles a 16x16x16 tile against the f16 form's 16, but it accumulates int32, so a
+// weight scale needs its own fold. It runs where the card has the intrinsic and STRATA_HIP_WMMA is on.
+#if STRATA_HIP && STRATA_WMMA && GEMM_WMMA
+#define GEMMI_WMMA 1
+#else
+#define GEMMI_WMMA 0
+#endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A
 template <int T, int SBB, int BM, bool SM>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
-    constexpr int P = 80, XM = SM ? 32 : BM;  // smem pitch in bytes: 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
-#if MMA_FMA
+    // smem pitch in bytes: 64 int8 + 16 of padding, which keeps rows 16-byte aligned for the vector copies. The
+    // pitch is not bank-conflict free (80 / 4 = 20 words, period 8, so rows r and r + 8 collide); a 72-byte pitch
+    // would separate all sixteen rows, but this body is fold-bound rather than fragment-read-bound, and the CUDA
+    // tensor-core branch shares the layout.
+    constexpr int P = 80, XM = SM ? 32 : BM;
+#if GEMMI_DP4A || GEMMI_WMMA
     constexpr int NB = 1;
 #else
     constexpr int NB = 2;
@@ -1739,7 +1759,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
-#if MMA_FMA
+#if GEMMI_DP4A || GEMMI_WMMA
         int b = 0;
 #else
         int b = kb & 1;
@@ -1756,6 +1776,13 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * ROWB(cols, SBB) : nullptr;
     const bool v16 = ((size_t)tl.w & 15) == 0 && ROWB(cols, SBB) % 16 == 0;  // QI::get2's 16-byte loads
     float acc[2][4][4] = {};
+#if GEMMI_WMMA
+    // The WMMA path's own f32 accumulator, a float2 per slot as the 8-bit intrinsic's output: accw[t * NTW + nt][i]
+    // is position STRATA_WMMA_ROW(lane, i) of tile t, weight row wn + nt * 16 + (lane & 15) — the layout the tail of
+    // this function stores. It is separate from `acc` because a sum of int32 (the WMMA's D) is folded here with the
+    // activation and weight scales, while `acc` keeps the dp4a and tensor-core paths' per-lane shape untouched.
+    float accw[4][8] = {};
+#endif
     const int nk = n64;
     // W step kb is decoded into registers during step kb - 1's mma and stored after it.
     int lo0, hi0, lo1, hi1; float wd0, wm0;
@@ -1780,19 +1807,21 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb++) {
-#if !MMA_FMA
+#if !GEMMI_DP4A && !GEMMI_WMMA
         if (kb + 1 < nk) ldx(kb + 1);
         if (kb + 1 < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + 1 < nk) ldw(kb + 1);
-#if MMA_FMA
+#if GEMMI_DP4A || GEMMI_WMMA
         const int b = 0;
 #else
         const int b = kb & 1;
 #endif
         constexpr int KS = scale32<T>() ? 32 : 16;  // depth of one mma (one weight scale)
         constexpr int MT = SM ? 1 : 2, NT8 = SM ? 2 : 4;
+        // The three bodies below fold the same int32 sums into acc[mt][nt][i]; GEMMI_WMMA writes the 8-bit WMMA's
+        // slots directly (i2f_small) and leaves the per-i scale to the store, since a lane's 8 slots share one X row.
         // X scales and sums of the step for this thread's rows (g, g + 8 of each mt), one vector load each.
         float2 xdv[2][2]; float4 xsv[2][2];
         #pragma unroll
@@ -1803,7 +1832,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
                 xdv[mt][i] = *(const float2*)xd[b][r];
                 if (QI<T>::MIN) xsv[mt][i] = *(const float4*)xsum[b][r];
             }
-#if MMA_FMA
+#if GEMMI_DP4A && !GEMMI_WMMA
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
             float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
@@ -1866,6 +1895,70 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         }
         __syncthreads();
         if (kb + 1 < nk) { ldx(kb + 1); stw(); }
+#elif GEMMI_WMMA
+        // One int8 WMMA per 16 columns, its int32 sum folded into the f32 accumulator with this position's activation
+        // scale and the 16-group's weight scale d (and min m). A lane's 8 slots are 8 positions of one weight row:
+        // accw[mt * NTW + nt][i] is position STRATA_WMMA_ROW(lane, i) of tile mt, weight row wn + nt * 16 + (lane & 15).
+        constexpr int NTW = SM ? 1 : 2;
+        const int l16 = lane & 15, w0 = STRATA_WMMA_K0(lane);
+        #pragma unroll
+        for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
+            strata_hip::strata_i8 sum[2][NTW];
+            #pragma unroll
+            for (int s = 0; s < KS / 16; s++) {
+                const int kk = h * KS + s * 16;
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+                    #pragma unroll
+                    for (int nt = 0; nt < NTW; nt++) {
+                        strata_hip::strata_ik a = strata_hip::strata_ld_wmma_i8(&xq[0][(wm + mt * 16 + l16) * P + kk + w0]);
+                        strata_hip::strata_ik bw = strata_hip::strata_ld_wmma_i8(&wq[(wn + nt * 16 + l16) * P + kk + w0]);
+                        // A 32-column weight scale chains its two 16-column steps in int32: exact (32 * 127^2 < 2^22)
+                        // and one fold instead of two. A 16-column scale folds inside the s step instead.
+                        sum[mt][nt] = strata_hip::strata_wmma_i8(a, bw, s == 0 ? strata_hip::strata_i8_zero() : sum[mt][nt]);
+                    }
+                if constexpr (KS == 16) {
+                    #pragma unroll
+                    for (int mt = 0; mt < MT; mt++)
+                        #pragma unroll
+                        for (int nt = 0; nt < NTW; nt++) {
+                            const float2 dm = *(const float2*)&wdm[h][wn + nt * 16 + l16];
+                            #pragma unroll
+                            for (int i = 0; i < 8; i++) {
+                                const int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                                const float2 xs = *(const float2*)&xd[0][r];
+                                float f = (float)sum[mt][nt][i] * ((kk % 64 >= 32 ? xs.y : xs.x) * dm.x);
+                                if (QI<T>::MIN) f -= ((const float*)&xsum[0][r])[h] * dm.y;
+                                accw[mt * NTW + nt][i] += f;
+                            }
+                        }
+                }
+            }
+            if constexpr (KS == 32) {
+                // The group's scale is one pair (wdm[h] for both halves: QI<T>::get indexes d/m by e / 32) and the
+                // min term needs the two per-16 X sums of the 32 columns, side by side.
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+                    #pragma unroll
+                    for (int nt = 0; nt < NTW; nt++) {
+                        // wdm is indexed by 16 columns, the scale is one per 32: entry 2h holds both halves' d and m.
+                        const float2 dm = *(const float2*)&wdm[2 * h][wn + nt * 16 + l16];
+                        #pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            const int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                            const float2 xs = *(const float2*)&xd[0][r];
+                            float f = (float)sum[mt][nt][i] * ((h & 1 ? xs.y : xs.x) * dm.x);
+                            if (QI<T>::MIN) {
+                                const float* xsv = (const float*)&xsum[0][r];
+                                f -= (xsv[2 * h] + xsv[2 * h + 1]) * dm.y;
+                            }
+                            accw[mt * NTW + nt][i] += f;
+                        }
+                    }
+            }
+        }
+        __syncthreads();
+        if (kb + 1 < nk) { ldx(kb + 1); stw(); }
 #else
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
@@ -1912,6 +2005,30 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         if (kb + 1 < nk) stw();
 #endif
     }
+#if GEMMI_WMMA
+    // [mt][nt] slot i is weight row n0 + wn + nt * 16 + (lane & 15) of position wm + mt * 16 +
+    // STRATA_WMMA_ROW(lane, i); the two differently-shaped tiles (SM's 32 x 32, the big one's 64 x 64) fall out of
+    // (NTW, MT) alone.
+    {
+        constexpr int NTW = SM ? 1 : 2, MTT = SM ? 1 : 2;
+        const int l16 = lane & 15;
+        #pragma unroll
+        for (int mt = 0; mt < MTT; mt++)
+            #pragma unroll
+            for (int nt = 0; nt < NTW; nt++) {
+                int n = n0 + wn + nt * 16 + l16;
+                if (n >= rows) continue;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                    if (r >= tl.cnt) continue;
+                    float* yr = y + (size_t)(tl.m0 + r) * y_stride;
+                    float v = (float)accw[mt * NTW + nt][i] * sc;
+                    yr[n] = act == 0 ? v : act == 1 ? silu(yr[n]) * v : yr[n] + v;
+                }
+            }
+    }
+#else
     #pragma unroll
     for (int mt = 0; mt < (SM ? 1 : 2); mt++)
         #pragma unroll
@@ -1928,6 +2045,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
                     yr[n + e] = act == 0 ? v : act == 1 ? silu(yr[n + e]) * v : yr[n + e] + v;
                 }
             }
+#endif
 }
 
 // gemmi_q in steps of S (64-deep K steps per barrier), taken only by gemmis_q6_k on sm_80+. Its loop shape makes ptxas
@@ -1939,7 +2057,7 @@ template <int T, int SBB, int BM, bool SM, int S = 1>
 __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     constexpr int P = 64 * S + 16, XM = SM ? 32 : BM;  // smem pitch in bytes: S * 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
-#if MMA_FMA
+#if GEMMI_DP4A
     constexpr int NB = 1;
     static_assert(S == 1, "the dp4a path steps 64 deep");
 #else
@@ -1960,7 +2078,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
-#if MMA_FMA
+#if GEMMI_DP4A
         int b = 0;
 #else
         int b = (kb / S) & 1;
@@ -2010,13 +2128,13 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb += S) {
-#if !MMA_FMA
+#if !GEMMI_DP4A
         if (kb + S < nk) ldx(kb + S);
         if (kb + S < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + S < nk) ldw(kb + S);
-#if MMA_FMA
+#if GEMMI_DP4A
         const int b = 0;
 #else
         const int b = (kb / S) & 1;
@@ -2035,7 +2153,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
                 xdv[mt][i] = *(const float2*)&xd[b][r][2 * s];
                 if (QI<T>::MIN) xsv[mt][i] = *(const float4*)&xsum[b][r][4 * s];
             }
-#if MMA_FMA
+#if GEMMI_DP4A
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
             float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
@@ -2142,7 +2260,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
 #endif
         }
         __syncthreads();
-#if MMA_FMA
+#if GEMMI_DP4A
         if (kb + 1 < nk) { ldx(kb + 1); stw(); }
 #else
         if (kb + S < nk) stw();
@@ -2166,8 +2284,10 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
             }
 }
 
-#if MMA_FMA
+#if GEMMI_DP4A
 #define GEMMIS_S 0
+#elif GEMMI_WMMA
+#define GEMMIS_S 0  // gemmi_qs has no int8 WMMA body yet
 #else
 #define GEMMIS_S 1  // gemmis_q6_k takes gemmi_qs (not measured on the dp4a path)
 #endif
@@ -6975,6 +7095,121 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
 
+// ---- QSA gather prefill (head_dim 256) ----
+// grid = (T, nkv), block = 128 (4 warps): token qi = blockIdx.x (position step[0] + qi) attends only its `sel` row of
+// cells (qsa_select's cell-list mode: [count, cells...], count -1 = dense row 0 ..= pos), so the block's cost is flat
+// in depth instead of sweeping the tile range. The structure is attn_decode_t's sel consumption (cell-list loads
+// through ldkv, per-lane slices, warp-summed scores, online softmax in chunks of C cells) with attn_prefill_t's
+// geometry: each block is one KV head, all G = nh / nkv query heads of it. hd = 256 (PER = 8: 32 lanes x 8 dims).
+// K/V are dequantized by ldkv exactly as attn_decode_t does (q8 or f16; the rotated turbo layouts would need Q and
+// the output rotated, and the HIP backend does not offer them).
+template <int G>
+__device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16* kc, const u16* vc, const float* qg,
+                                                      float* out, const int* step, int nh, int nkv, float scale,
+                                                      const int* sel, int sst) {
+    constexpr int hd = 256, PER = 8, C = 32, W = 4, J = C / W;  // cells per chunk, per warp
+    extern __shared__ float ga_sm[];
+    float* sq = ga_sm;                  // G * hd query values
+    float* sacc = sq + G * hd;          // W * hd block partials of the epilogue
+    float* ss = sacc + W * hd;          // G * C scores of the chunk, then their weights
+    float* sc = ss + G * C;             // G rescale factors
+    float* sm = sc + G;                 // G running maxima
+    float* sl = sm + G;                 // G running sums
+    const int qi = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int* s = sel + (size_t)qi * sst;
+    int n = s[0], dense = n < 0;
+    if (dense) n = step[0] + qi + 1;
+    auto cell = [&](int i) { return dense ? i : s[1 + i]; };
+    for (int i = tid; i < G * hd; i += 128) sq[i] = q[(size_t)qi * nh * hd + kvh * G * hd + i];
+    if (tid < G) { sm[tid] = -INFINITY; sl[tid] = 0.0f; }
+    __syncthreads();
+    float acc[G][PER];
+    for (int i = 0; i < G; i++)
+        for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
+    for (int c0 = 0; c0 < n; c0 += C) {
+        // This warp's J cells of the chunk: each lane the 8 dims at lane * 8 (ascending dims, as attn_decode_t).
+        unsigned kr[J][PER / 2];
+        float kf[J][PER];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int t = c0 + w * J + j;
+            for (int d = 0; d < PER / 2; d++) kr[j][d] = 0;
+            if (t < n) {
+                size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
+                ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[j]);
+            }
+            for (int d = 0; d < PER; d++) kf[j][d] = hraw(kr[j], d);
+        }
+#pragma unroll
+        for (int j = 0; j < J; j++)
+#pragma unroll
+            for (int i = 0; i < G; i++) {
+                float s = 0.0f;
+                for (int d = 0; d < PER; d++) s += sq[i * hd + lane * PER + d] * kf[j][d];
+                s = warp_sum(s);
+                int t = c0 + w * J + j;
+                if (lane == 0) ss[i * C + w * J + j] = t < n ? s * scale : -INFINITY;
+            }
+        __syncthreads();
+        // Online softmax: warp w owns heads w, w + W, ...; it reads all C cells the four warps wrote.
+        for (int i = w; i < G; i += W) {
+            float mn = fmaxf(sm[i], warp_max(ss[i * C + lane]));
+            float cs = sm[i] == -INFINITY ? 0.0f : expf(sm[i] - mn);
+            float e = expf(ss[i * C + lane] - mn);
+            ss[i * C + lane] = e;
+            float l = sl[i] * cs + warp_sum(e);
+            if (lane == 0) { sm[i] = mn; sl[i] = l; sc[i] = cs; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < G; i++)
+            for (int d = 0; d < PER; d++) acc[i][d] *= sc[i];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int t = c0 + w * J + j;
+            if (t >= n) continue;
+            unsigned vr[PER / 2];
+            size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
+            ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vr);
+            float e[G];
+            for (int i = 0; i < G; i++) e[i] = ss[i * C + w * J + j];
+#pragma unroll
+            for (int i = 0; i < G; i++)
+                for (int d = 0; d < PER; d++) acc[i][d] += e[i] * hraw(vr, d);
+        }
+        __syncthreads();
+    }
+    // Epilogue: sum the four warps' cell partials, normalize as attn_prefill_t does (inv = sc / den, no sink here).
+#pragma unroll
+    for (int i = 0; i < G; i++) {
+        for (int d = 0; d < PER; d++) sacc[w * hd + lane * PER + d] = acc[i][d];
+        __syncthreads();
+        float inv = sl[i] > 0.0f ? 1.0f / sl[i] : 0.0f;
+        for (int x = tid; x < hd; x += 128) {
+            float o = sacc[x] + sacc[hd + x] + sacc[2 * hd + x] + sacc[3 * hd + x];
+            float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + i) * 2 * hd + hd + x]) : 1.0f;
+            out[(size_t)qi * nh * hd + (kvh * G + i) * hd + x] = o * inv * gate;
+        }
+        __syncthreads();
+    }
+}
+// QSA cell lists only exist for hd = 256; the launcher bails on anything else. G is the query group of a KV head
+// (nh / nkv): a switch rather than a runtime loop, so the per-thread accumulator stays in registers.
+extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const float* q, const u16* kc, const u16* vc,
+                                                                     const float* qg, float* out, const int* step, int T,
+                                                                     int nh, int nkv, float scale, const int* sel, int sst) {
+    switch (nh / nkv) {
+        case 1: attn_prefill_gather_t<1>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 2: attn_prefill_gather_t<2>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 4: attn_prefill_gather_t<4>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 8: attn_prefill_gather_t<8>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 12: attn_prefill_gather_t<12>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 16: attn_prefill_gather_t<16>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        default: __trap();
+    }
+}
+
+
 // ---- QSA sparse attention indexer (qwen4exp, see Model::qsa) ----
 // Raw indexer keys (128 dims) are pooled per block of 4 positions: mean, rms norm, NEOX rope at the block's first
 // position. A query row scores each complete block by sum over its 4 heads of relu(q . k) / sqrt(128) and attends to
@@ -6986,8 +7221,10 @@ DEF_FA(64) DEF_FA(128) DEF_FA(256)
 // p0 / 4 + i if this call completes it. Members before p0 come from `ring` (the raw keys of the last 32 positions,
 // slot = position % 32); CTA 0, the only one reading the ring, then stores this call's keys. 32 rows, more than a
 // verify writes: after a rollback the keys of the kept positions are still there.
+// `off`: the positions a K/V window dropped (a multiple of 128): step[0] is a cache row, the block's RoPE position is
+// its first row + off.
 extern "C" __global__ void qsa_pool(const float* ik, float* ring, float* pool, const float* w, const int* step, int t,
-                                    int n_rot, float base, float eps) {
+                                    int n_rot, float base, float eps, int off) {
     int d = threadIdx.x, p0 = step[0], b = p0 / 4 + blockIdx.x;
     __shared__ float sx[QSA_D];
     if (4 * b + 4 <= p0 + t) {
@@ -7002,7 +7239,7 @@ extern "C" __global__ void qsa_pool(const float* ik, float* ring, float* pool, c
         int half = n_rot / 2, i = d < half ? d : d - half;
         float y = sx[d];
         if (d < n_rot) {
-            double theta = (double)(4 * b) * pow((double)base, -2.0 * i / n_rot);
+            double theta = (double)(4 * b + off) * pow((double)base, -2.0 * i / n_rot);
             float s = (float)sin(theta), c = (float)cos(theta);
             y = d < half ? sx[d] * c - sx[d + half] * s : sx[d - half] * s + sx[d] * c;
         }
@@ -7060,12 +7297,15 @@ __device__ int block_scan(int v, int* tot) {
 // mw = 0: sel row r (sst ints) = [cell count, cells...] with the 4 cells of each block, then the tail, or count -1
 // for a dense row. mw > 0: bit b of mask row r (mw words) set for each selected block and the tail block (all bits
 // for a dense row); the caller's causal check hides the cells past the row's position.
+// win > 0 (a sliding K/V window): only the complete blocks inside the row's last `win` positions compete, from block
+// lo on; a row with at most `top` of them is dense, and the attention's own `win` bounds it.
 extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score, int* sel, unsigned* mask, const int* step,
-                                                              int r0, int nbs, int top, int sst, int mw) {
+                                                              int r0, int nbs, int top, int sst, int mw, int win) {
     int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x;
+    int lo = win > 0 && pos + 1 > win ? (pos + 1 - win + 3) / 4 : 0;
     const unsigned* u = (const unsigned*)score + (size_t)r * nbs;  // scores are >= +0: their bits order as the values
     sel += (size_t)r * sst; mask += (size_t)r * mw;
-    if (nb <= top) {
+    if (nb - lo <= top) {
         if (mw) for (int i = tid; i < mw; i += blockDim.x) mask[i] = ~0u;
         else if (tid == 0) sel[0] = -1;
         return;
@@ -7079,7 +7319,7 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
     for (int sh = 24; sh >= 0; sh -= 8) {
         for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
         __syncthreads();
-        for (int i = tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 255], 1);
+        for (int i = lo + tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 255], 1);
         __syncthreads();
         if (tid == 0) {
             int bin = 255;
@@ -7095,7 +7335,7 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
         __syncthreads();
     }
     // Ordered compaction: thread tid walks blocks [tid * cs, ...) knowing the selections before its chunk.
-    int cs = (nb + blockDim.x - 1) / blockDim.x, i0 = min(nb, tid * cs), i1 = min(nb, i0 + cs), gt = 0, eq = 0, tg, te;
+    int cs = (nb - lo + blockDim.x - 1) / blockDim.x, i0 = min(nb, lo + tid * cs), i1 = min(nb, i0 + cs), gt = 0, eq = 0, tg, te;
     for (int i = i0; i < i1; i++) { gt += u[i] > thr; eq += u[i] == thr; }
     gt = block_scan(gt, &tg);
     eq = block_scan(eq, &te);
