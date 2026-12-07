@@ -6180,11 +6180,11 @@ extern "C" __global__ void att_softmax(u16* s, float* inv, int qb, int L, int po
     else att_softmax_wave<false>(row, inv + r, n, L, 0);
 }
 
-extern "C" __global__ void att_tile_softmax(u16* s, float* acc, float* mrun, float* srun, int KB, int ncol, int k0,
-                                            int pos, int nhg, int hd, const unsigned* qm, int mw) {
+extern "C" __global__ void att_tile_softmax(u16* s, u16* acc, float* mrun, float* srun, int KB, int ncol, int k0,
+                                            int pos, int q0, int nhg, int hd, const unsigned* qm, int mw) {
     int c = blockIdx.x, tid = threadIdx.x;
     if (c >= ncol) return;
-    int qq = c / nhg, n = pos + qq + 1, kmax = min(KB, n - k0);
+    int qq = q0 + c / nhg, n = pos + qq + 1, kmax = min(KB, n - k0);
     const unsigned* mr = qm ? qm + (size_t)qq * mw : nullptr;
     u16* col = s + (size_t)c * KB;
     __shared__ float sm[256];
@@ -6203,8 +6203,8 @@ extern "C" __global__ void att_tile_softmax(u16* s, float* acc, float* mrun, flo
     float mold = (k0 == 0) ? -3.402823466e38f : mrun[c];
     float mnew = fmaxf(mold, sm[0]);
     float corr = (mold == -3.402823466e38f) ? 0.f : ATT_EXP(mold - mnew);
-    float* a = acc + (size_t)c * hd;
-    for (int d = tid; d < hd; d += blockDim.x) a[d] = (k0 == 0) ? 0.f : a[d] * corr;
+    u16* a = acc + (size_t)c * hd;
+    for (int d = tid; d < hd; d += blockDim.x) a[d] = (k0 == 0) ? (u16)0 : f2h(h2f(a[d]) * corr);
     float sum = 0.f;
     for (int k = tid; k < KB; k += blockDim.x) {
         float e = 0.f;
@@ -6214,7 +6214,7 @@ extern "C" __global__ void att_tile_softmax(u16* s, float* acc, float* mrun, flo
             if (sel) e = ATT_EXP(h2f(col[k]) - mnew);
         }
         sum += e;
-        col[k] = f2h(e);
+        col[k] = f2h(e * 0.000244140625f);
     }
     sm[tid] = sum;
     __syncthreads();
@@ -6229,14 +6229,15 @@ extern "C" __global__ void att_tile_softmax(u16* s, float* acc, float* mrun, flo
     }
 }
 
-extern "C" __global__ void att_out(float* out, const float* acc, const float* srun, const float* qg,
+extern "C" __global__ void att_out(float* out, const u16* acc, const float* srun, const float* qg,
                                    int t, int nh, int nhg, int hd) {
     int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= t * nh * hd) return;
     int d = i % hd, r = i / hd, h = r % nh, qq = r / nh;
     int crow = ((h / nhg) * t + qq) * nhg + h % nhg;
-    float s = srun[crow] > 0.f ? 1.f / srun[crow] : 0.f;
-    float4 v = *(const float4*)(acc + (size_t)crow * hd + d);
+    float s = srun[crow] > 0.f ? 4096.f / srun[crow] : 0.f;
+    const u16* ap = acc + (size_t)crow * hd + d;
+    float4 v = make_float4(h2f(ap[0]), h2f(ap[1]), h2f(ap[2]), h2f(ap[3]));
     if (qg) {
         const float* g = qg + (size_t)qq * nh * 2 * hd + (size_t)h * 2 * hd + hd + d;
         v.x *= s * sigmoid(g[0]); v.y *= s * sigmoid(g[1]); v.z *= s * sigmoid(g[2]); v.w *= s * sigmoid(g[3]);
@@ -6281,8 +6282,9 @@ extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* 
         for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                \
             float v[8];                                                                                           \
             deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                       \
-            u16* dst = out + (size_t)blockIdx.x * cols + s * 8;                                                \
-            for (int i = 0; i < 8; i++) dst[i] = f2h(v[i] * sc);                                         \
+            u16 h[8];                                                                                             \
+            for (int i = 0; i < 8; i++) h[i] = f2h(v[i] * sc);                                                    \
+            *(uint4*)(out + (size_t)blockIdx.x * cols + s * 8) = *(const uint4*)h;                                 \
         }                                                                                                         \
     }                                                                                                             \
                                               \

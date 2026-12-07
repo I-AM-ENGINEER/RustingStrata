@@ -9,7 +9,7 @@ use crate::expert_cache::{ExpertCache, MATS};
 use crate::model::Model;
 use crate::weights::Prefetch;
 
-/// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
+/// Experts staged per group when a layer routes to experts outside the cache. Staging holds STAGE_GROUPS groups.
 const STAGE: usize = 16;
 
 fn phase_on() -> bool {
@@ -17,19 +17,30 @@ fn phase_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("STRATA_PHASE").is_some())
 }
 
-static PHASE_MS: std::sync::Mutex<[f64; 4]> = std::sync::Mutex::new([0.0; 4]);
+static PHASE_MS: std::sync::Mutex<[f64; 8]> = std::sync::Mutex::new([0.0; 8]);
 static PHASE_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn phase2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_PHASE").is_ok_and(|v| v == "2"))
+}
 
 fn phase_add(i: usize, d: std::time::Duration) {
     if let Ok(mut m) = PHASE_MS.lock() { m[i] += d.as_secs_f64() * 1e3; }
 }
 
 fn phase_report(chunk_ms: f64) {
+    let n = PHASE_N.swap(0, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut m) = PHASE_MS.lock() {
         let o = PHASE_OTHER.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3;
         crate::say!("phase: chunk {:.0} ms = mixer {:.0} (attn {:.0}) + ffn {:.0} + loop-other {:.0} + outside {:.0}",
                     chunk_ms, m[0], m[1], m[2], o, chunk_ms - m[0] - m[2] - o);
-        *m = [0.0; 4];
+        if phase2() {
+            crate::say!("phase2: ffn {:.0} = route {:.0} + pack {:.0} + experts {:.0} + combine {:.0}; {} staged + {} resident experts",
+                        m[2], m[4], m[5], m[6], m[7], n >> 32, n & 0xffff_ffff);
+        }
+        *m = [0.0; 8];
     }
 }
 
@@ -44,7 +55,7 @@ fn phase_report(chunk_ms: f64) {
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
 
 /// Number of staging sections rotated by the copy and compute pipeline.
-const STAGE_GROUPS: usize = 3;
+const STAGE_GROUPS: usize = 10;
 
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
 /// weight transfer, and its CPU cost grows with the number of routed rows.
@@ -116,67 +127,116 @@ pub(super) struct Scratch {
     staging: Buf,
 }
 
-impl Scratch {
-    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
-        let c = &m.cfg;
-        let mut stage_bytes = 0;
-        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
-        for il in 0..max_il {
-            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
-            let mut b = 0;
-            for name in MATS {
-                if let Ok(t) = m.w.layer(il, name) {
-                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
-                }
+/// The regions of a scratch of `chunk` tokens, as element counts (no device: `Scratch::new` allocates them). The
+/// layout grows linearly with the chunk but for the staging sections, so `bytes_for` answers without allocating.
+struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, dflash_mean: usize, ints: usize, tiles: usize, staging: usize }
+
+fn plan(m: &Model, chunk: usize) -> Plan {
+    let c = &m.cfg;
+    let mut stage_bytes = 0;
+    let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+    for il in 0..max_il {
+        if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+        let mut b = 0;
+        for name in MATS {
+            if let Ok(t) = m.w.layer(il, name) {
+                b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
             }
-            stage_bytes = stage_bytes.max(b);
         }
-        let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
-        let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
-        let q = c.n_head * c.head_dim;
-        let hd = c.hc_n.max(1) * ne;
-        let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
-        let mut at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
-        let mix_end = at;
+        stage_bytes = stage_bytes.max(b);
+    }
+    let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+    let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
+    let q = c.n_head * c.head_dim;
+    let hd = c.hc_n.max(1) * ne;
+    let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
+    let mut at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
+    let mix_end = at;
+    at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
+    let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
+    let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+    let mut total = at.max(mix_end);
+    // A dense rotated file rotates mixer inputs too, so its "hr" overlaps neither region.
+    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
+    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    if c.hc_n > 0 {
         at = base;
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
-        let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
-        let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
-        let mut total = at.max(mix_end);
-        // A dense rotated file rotates mixer inputs too, so its "hr" overlaps neither region.
-        let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
-        let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
-        if c.hc_n > 0 {
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
-            total = at;
-        } else if c.mhc_streams > 0 {
-            let md = c.mhc_streams * ne;
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            xn = take(md);
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (hg, mix, mo) = (take(md), take(ne), take(ne));
-            total = at;
-        }
-        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
+        total = at;
+    } else if c.mhc_streams > 0 {
+        let md = c.mhc_streams * ne;
+        at = base;
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        xn = take(md);
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (hg, mix, mo) = (take(md), take(ne), take(ne));
+        total = at;
+    }
+    let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+    Plan {
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+        total,
+        feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
+        dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
+        dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { ne * chunk } else { 0 },
+        ints: 3 * chunk * k,
+        tiles: 2 * n_tiles,
+        staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
+    }
+}
+
+impl Scratch {
+    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+        let p = plan(m, chunk);
+        Scratch::with_slab(m, gpu, chunk, gpu.zeros::<f32>(p.total)?)
+    }
+
+    /// `new` with the slab taken from elsewhere: `--chunk auto` lays the slab out in the arena that shares VRAM with
+    /// the expert pool, so growing the buffer takes the pool's tail instead of a new allocation (`pf_set`). The slab is
+    /// zeroed here: `new` got a fresh `zeros` buffer, but this one may sit where the pool's evicted slots held quantized
+    /// weights, and regions like `mo` are accumulated into (`moe_combine_seq`: `x += y`) before anything writes them.
+    pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf) -> anyhow::Result<Scratch> {
+        let p = plan(m, chunk);
+        anyhow::ensure!(slab.len() >= 4 * p.total, "prefill slab: {} bytes, {} needed for {chunk} tokens", slab.len(), 4 * p.total);
+        gpu.memset(&slab)?;
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
-            slab: gpu.zeros::<f32>(total)?,
-            feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
-            dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
-            dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 })?,
+            chunk, lay: p.lay,
+            slab,
+            feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
+            dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
+            dflash_mean: (p.dflash_mean > 0).then(|| gpu.zeros::<f32>(p.dflash_mean)).transpose()?,
+            ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
+            staging: gpu.zeros::<u8>(p.staging)?,
         })
+    }
+
+    /// Bytes of VRAM the slab of a scratch of `chunk` tokens takes (the region `--chunk auto` takes from the pool).
+    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
+
+    /// Bytes of VRAM a scratch of `chunk` tokens takes, without allocating it.
+    pub fn bytes_for(m: &Model, chunk: usize) -> usize {
+        let p = plan(m, chunk);
+        4 * (p.total + p.feat + p.dflash_feat + p.dflash_mean + p.ints + p.tiles) + p.staging
+    }
+
+    /// The largest chunk between `min` and `max` whose scratch fits `budget` bytes (a `--chunk auto` prefill sizes its
+    /// buffer to the prompt: a bigger buffer holds more rows of one pass, and every pass restages the experts it misses).
+    pub fn fit_chunk(m: &Model, budget: usize, min: usize, max: usize) -> usize {
+        let (mut lo, mut hi, mut best) = (min, max.max(min), min);
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if Scratch::bytes_for(m, mid) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        best
     }
 
     /// Bytes of VRAM this scratch takes.
@@ -209,7 +269,11 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
-        let r = self.prefill_with(tokens, &mut |_| Ok(()))?;
+        let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        // `--chunk auto`: the prompt is done, so the buffer's VRAM goes back to the expert cache before the reply runs.
+        let done = self.pf_end().and_then(|()| self.adapt_experts());
+        let r = r?;
+        done?;
         if fresh {
             self.ext_draft_sync_prompt(tokens)?;
         } else if self.tail().ext_draft.is_some() {
@@ -225,6 +289,9 @@ impl GpuModel<'_> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
         if tokens.len() < self.short { return short(self); }
+        // `--chunk auto`: a prompt long enough to pay for the switch runs in a buffer that holds it in fewer passes.
+        self.pf_grow(tokens.len())?;
+        let chunk = self.pf.as_ref().map_or(chunk, |p| p.chunk);
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         self.kv_need(self.cur, self.pos + tokens.len())?;
         // STRATA_PF_ADAPT=N: place the hot experts after every N-th chunk of a long prompt, not only after all of it,
@@ -295,13 +362,16 @@ impl GpuModel<'_> {
     }
 
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
-    /// expert to place: skip the scan over all its entries (issue #34 R2).
-    fn adapt_experts(&mut self) -> anyhow::Result<()> {
+    /// expert to place: skip the scan over all its entries (issue #34 R2). With a prefill buffer above its resting size
+    /// (`--chunk auto`) the placement waits: `settle` would take the experts the buffer pushed out back into VRAM from
+    /// the model, while the end of the prompt (`pf_end`) returns them from host memory, where they already are.
+    pub(super) fn adapt_experts(&mut self) -> anyhow::Result<()> {
         let (adapt, keep) = (self.adapt_every > 0, self.keep_decode_set);
         let mut p = Some(&mut *self);
         while let Some(q) = p {
+            let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -342,6 +412,10 @@ impl GpuModel<'_> {
         let logits = self.prefill_with(&tokens[keep..], between)?;
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        // `--chunk auto`: the request's pieces are done; the buffer's VRAM goes back to the expert cache, and the
+        // prompt's routing is placed now (the placement waited while the buffer was above its resting size).
+        self.pf_end()?;
+        self.adapt_experts()?;
         Ok((logits, reused))
     }
 
@@ -484,7 +558,7 @@ impl GpuModel<'_> {
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
-            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
+            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
         }
         // Missed experts are read from the mapped weights in the order the staging copies take them.
@@ -558,7 +632,8 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-        let early_enabled = rows.is_none() && g.beside_overlaps();
+        let early_enabled = rows.is_none() && g.beside_overlaps()
+            && std::env::var("STRATA_STAGE_EARLY").map(|v| v != "0").unwrap_or(true);
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
@@ -831,6 +906,7 @@ impl GpuModel<'_> {
             if dense.is_some() { rot(h, ne, 0, t)?; }
             if phase_on() { PHASE_OTHER.fetch_add(ph_mid.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); g.sync()?; }
             let ph_ff = std::time::Instant::now();
+            let mut ph_t = ph_ff;
             match &ly.ffn {
                 Ffn::Dense { gate, up, down } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
@@ -873,6 +949,7 @@ impl GpuModel<'_> {
                     probe(&mut tr, "router", &pf.slab, at(l.rl), c.n_expert, t)?;
                     probe(&mut tr, "weights", &pf.slab, at(l.wts), k, t)?;
                     let ids = g.get::<i32>(&pf.ints, 0, t * k)?;
+                    if phase2() { g.sync()?; phase_add(4, ph_ff.elapsed()); ph_t = std::time::Instant::now(); }
                     // Ids outside 0..n_expert mean the router ran on corrupt logits (issue #25: one prefill past ~128k
                     // tokens). Fail here with the place, not in the index math below. ponytail: the root cause is still open.
                     if let Some(&bad) = ids.iter().find(|&&e| e < 0 || e as usize >= c.n_expert) {
@@ -909,6 +986,14 @@ impl GpuModel<'_> {
                     }
                     g.put(&xrow, &pf.ints, n * k)?;
                     g.put(&inv, &pf.ints, 2 * n * k)?;
+                    if trace {
+                        // The combine maps (token, j) to `ye` rows through `inv`: a stale or short upload there reads
+                        // outside the buffer, and the symptom is a huge value in the layer's output, not here.
+                        let v = g.get::<i32>(&pf.ints, 2 * n * k, t * k)?;
+                        let bad = v.iter().filter(|&&e| e < 0 || e as usize >= t * k).count();
+                        tr.push_str(&format!(" inv {}/{} bad {bad}", v.iter().map(|&e| e as i64).max().unwrap_or(-1), t * k));
+                    }
+                    if phase2() { g.sync()?; phase_add(5, ph_t.elapsed()); ph_t = std::time::Instant::now(); }
                     let cpu = if cpu_experts.is_empty() { None } else {
                         let mut pairs: Vec<_> = cpu_experts.iter().flat_map(|&e| {
                             let xrow = &xrow;
@@ -996,6 +1081,9 @@ impl GpuModel<'_> {
                     let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
                         .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, lx.mats.each_ref().map(|m| pool + (s as usize * stride + m.off) as u64))) }).collect();
                     let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
+                    if phase2() {
+                        PHASE_N.fetch_add(((staged.iter().map(Vec::len).sum::<usize>() as u64) << 32) | res.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let mut chunks = vec![Vec::new(); ns];
                     let mut acc = 0;
                     for &r in &res {
@@ -1106,6 +1194,7 @@ impl GpuModel<'_> {
                         } else { None };
                         Ok((job.map(|j| j.join().expect("CPU expert thread")), gpu_time))
                     })?;
+                    if phase2() { g.sync()?; phase_add(6, ph_t.elapsed()); ph_t = std::time::Instant::now(); }
                     if let Some((o, cpu_time)) = cpu_out {
                         let dst = l.ye + (t * k * ne - o.len());
                         g.copy_independent(&mut || g.put(&o, &pf.slab, dst))?;
@@ -1136,11 +1225,12 @@ impl GpuModel<'_> {
                         stage_early(cache, il + 1, &experts)?;
                         ahead = Some(experts);
                     }
-                    g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
-                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    // The combine adds into `mo` (hc models) or into `x`: garbage there shows as a huge layer output.
+                    if ly.hc.is_some() { probe(&mut tr, "mo", &pf.slab, at(l.mo), ne, t)?; }
+                    g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
             }
-            if phase_on() { g.sync()?; phase_add(2, ph_ff.elapsed()); }
+            if phase_on() { g.sync()?; phase_add(2, ph_ff.elapsed()); if phase2() { phase_add(7, ph_t.elapsed()); } }
             let ph_post = std::time::Instant::now();
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }

@@ -463,6 +463,12 @@ type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
 pub const SNAP_MAX: usize = 16;
 pub const SNAP_STRIDE: usize = 4;
 
+/// `--chunk auto`: the prefill buffer is sized per prompt. `min` is the chunk the model rests with (short prompts run
+/// in it, untouched) and `max` the largest the VRAM leaves room for once the weights, the KV cache and a floor of
+/// expert slots are paid for.
+#[derive(Clone, Copy)]
+pub struct PfAuto { pub min: usize, pub max: usize }
+
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
@@ -571,6 +577,10 @@ pub struct GpuModel<'a> {
     pub short: usize,
     /// Prefill scratch (None: prompts go through `step`).
     pf: Option<prefill::Scratch>,
+    /// `--chunk auto`: the scratch is a per-prompt buffer, and the expert cache owns the VRAM it does not need now.
+    pf_auto: Option<PfAuto>,
+    /// The one allocation the prefill slab and the expert pool share (`--chunk auto`): slab at the low end, pool above.
+    pf_arena: Option<Buf>,
     /// Scratch of `step_batch` (`--parallel` above `STEP_ROWS` on a plain dense model).
     bt: Option<Batch>,
     mtp: Option<MtpHead>,
@@ -679,33 +689,34 @@ fn copy_rate(gpu: &dyn Backend) -> anyhow::Result<f64> {
 impl<'a> GpuModel<'a> {
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1)
+        Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None)
     }
 
     /// `load` with `n` slots: sequences with their own KV cache and recurrent state each (`ctx` tokens a slot), which
     /// `step_rows` decodes together. No MTP draft head; not for hyper-connection, PLE or QSA models.
     pub fn load_slots(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, n: usize) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, n)
+        Self::load_part(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, n, None)
     }
 
     /// `load_split` with the same VRAM margin on every device.
     pub fn load_split(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, ns: usize) -> anyhow::Result<GpuModel<'a>> {
         let margins = vec![vram_margin; gpus.len()];
-        Self::load_split_margins(m, gpus, ctx, chunk, &margins, None, k, ns)
+        Self::load_split_margins(m, gpus, ctx, chunk, &margins, None, k, ns, None)
     }
 
     /// `load` with the layers split over `gpus` in proportion to their free VRAM, or to the shares `split` (`--split`,
     /// or the layer counts `calibrate` chose) when given (each device then fills the rest
     /// of its VRAM with expert slots, keeping its entry of `vram_margin` free), and `ns` slots as in `load_slots`.
-    /// One device: `load` or `load_slots`.
-    pub fn load_split_margins(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: &[usize], split: Option<&[f64]>, k: usize, ns: usize) -> anyhow::Result<GpuModel<'a>> {
+    /// One device: `load` or `load_slots`. `auto`: see `load_part`.
+    pub fn load_split_margins(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: &[usize], split: Option<&[f64]>, k: usize, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
         ensure!(vram_margin.len() == gpus.len(), "{} VRAM margin(s) for {} device(s)", vram_margin.len(), gpus.len());
         ensure!(split.is_none_or(|s| s.len() == gpus.len()), "{} layer share(s) for {} device(s)", split.map_or(0, |s| s.len()), gpus.len());
         let n = m.cfg.n_layer;
         if gpus.len() == 1 {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
-            return if ns > 1 { Self::load_slots(m, g, ctx, chunk, margin, ns) } else { Self::load(m, g, ctx, chunk, margin, k) };
+            let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
+            return Self::load_part(m, g, ctx, chunk, margin, kk, 0..n, nn, auto);
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
         let free = gpus.iter().map(|g| Ok(g.mem_info()?.0 as f64)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -724,7 +735,12 @@ impl<'a> GpuModel<'a> {
             ensure!(!r.is_empty(), "device {i} gets no layers ({:.0}% of {n}, free VRAM {:.0} MB; see --split)", 100.0 * share[i] / total, free[i] / 1048576.0);
             ensure!(ple.iter().all(|il| r.contains(il)) || !ple.iter().any(|il| r.contains(il)), "the PLE layers would be split across devices");
             crate::say!("device {i} ({}): layers {}..{}, host-to-VRAM copy {:.0} MB/s", gpu.name(), r.start, r.end, rates[i]);
-            parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns)?);
+            parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto)?);
+        }
+        // One prompt runs in one chunk on every device: the buffer is as large as the tightest device allows.
+        if auto.is_some() {
+            let max = parts.iter().filter_map(|p| p.pf_auto).map(|a| a.max).min().unwrap_or(chunk);
+            for p in &mut parts { if let Some(a) = p.pf_auto.as_mut() { a.max = max; } }
         }
         // Every part holds the state of every slot (a part short of VRAM takes fewer).
         let fit: Vec<usize> = parts.iter().map(|p| p.slots()).collect();
@@ -739,7 +755,11 @@ impl<'a> GpuModel<'a> {
         Ok(acc)
     }
 
-    fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize) -> anyhow::Result<GpuModel<'a>> {
+    /// `auto` (`--chunk auto`): `(min, max_cap)`; `chunk` is then the small chunk the model rests with. The buffer
+    /// grows per prompt (`pf_start`) and gives the VRAM back after it (`pf_end`); `max_cap` 0 means "as much as the
+    /// VRAM allows". A model whose chunk-sized buffers are allocated before the VRAM free is known (hyper-connections)
+    /// keeps the fixed chunk.
+    fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         let last = range.end == m.cfg.n_layer;
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
@@ -747,6 +767,13 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
+        let auto = auto.filter(|&(min, _)| chunk >= min && chunk > 0);
+        if auto.is_some() && c.mhc_streams > 0 {
+            crate::say!("--chunk auto: the mHC router buffers of this model are sized at the load, so the chunk stays {chunk}");
+        }
+        // The mHC routers' buffers (mhc_rows) are allocated with the layers, before this part knows its free VRAM; the
+        // slots of --parallel share one chunk (their rows come from `bt`, sized once).
+        let auto = auto.filter(|_| c.mhc_streams == 0 && ns == 1);
         let up = |name: &str| -> anyhow::Result<GpuTensor> { gpu.upload(&m.w.get(name)?) };
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
@@ -1157,14 +1184,83 @@ impl<'a> GpuModel<'a> {
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
+        let pf_min = chunk.min(ctx);
+        let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
+        // Dense prefill attention screens the whole KV cache in f16 and keeps a block of scores beside it. Those
+        // buffers grow with the depth of the pass, are allocated when a pass first needs them and must not find the
+        // pools' VRAM: with no room the GEMMs run without the workspace they want (measured on the second pass of a
+        // 16k prompt: attention 6.8 s against 2.4 s). Their largest size follows the context.
+        let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + (256 << 20);
+        // `--chunk auto`: one arena holds the expert pools (packed from its start) and the prefill slab (its top). It
+        // is all the free VRAM less the reserve: `--vram-margin` (at least 1.5 GB: the card must not sit at 100%, or it
+        // spills into shared memory and a long prefill hits the job timeout), the attention buffers above, the 128 MB
+        // the late buffers need and the 256 MB the slab's own buffers (staging, tile lists) take outside it.
+        let arena_bytes = if auto.is_some() && c.is_moe() && m.loras.is_empty() {
+            (&*gpu).mem_info()?.0.saturating_sub(vram_margin.max(1536 << 20)).saturating_sub(att_reserve).saturating_sub(128 << 20)
+        } else {
+            0
+        };
+        // The largest buffer the arena can hold: growing the slab takes slots off the pools, so the answer is the same
+        // budget the load leaves the cache (`fit_chunk` counts the slab's own buffers too).
+        let pf_max = match auto {
+            Some((_, cap)) if arena_bytes > pf_slab_rest + (320 << 20) => {
+                let cap = if cap == 0 { ctx } else { cap.min(ctx) };
+                prefill::Scratch::fit_chunk(m, arena_bytes - pf_slab_rest - (320 << 20), pf_min, cap.max(pf_min))
+            }
+            _ => pf_min,
+        };
         // Hyper-connection prefill scratch is ~4x larger a token, so a large chunk leaves fewer expert slots: qwen4exp at
         // 943 tokens (warm) prefills 447 tok/s with 1024, 347 with 4096. Long prompts gain (each chunk restages the experts
         // not resident: Flash-Next at 4764 tokens 132 -> 158 tok/s on a 3060), so `calibrate` picks per machine.
-        let pf = if chunk > 0 && m.loras.is_empty() { Some(prefill::Scratch::new(m, &*gpu, chunk.min(ctx))?) } else { None };
+        //
+        // `--chunk auto`: the prefill slab and the expert pools share one allocation (an arena): the pools are packed
+        // from its start and the slab takes its top, so a long prompt grows the slab by handing the pools' tail to host
+        // memory (`ExpertCache::fit_below`) and the experts that stay never leave VRAM. The slab's VRAM goes back to
+        // the pools as the prompt ends.
+        let mut pf_arena: Option<Buf> = None;
+        let mut arena_cache = None;
+        if arena_bytes > pf_slab_rest + (256 << 20) {
+            match gpu.zeros::<u8>(arena_bytes) {
+                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, a.len() - pf_slab_rest))) {
+                    Ok(mut c) => {
+                        c.uncap();
+                        // Host memory for the experts the biggest prompt pushes out of the pool: they come back over
+                        // PCIe instead of a second read of the model. One allocation at the load (a prompt must not
+                        // wait for the system to commit gigabytes), as large as the buffer of `STRATA_CHUNK_MAX`
+                        // tokens takes, and never more than the RAM that is free.
+                        let want = prefill::Scratch::slab_bytes(m, pf_max).saturating_sub(pf_slab_rest);
+                        let ram = crate::memory::available_ram().unwrap_or(0) as usize;
+                        let evict = want.min(ram.saturating_sub(2 << 30));
+                        if evict < want {
+                            crate::say!("--chunk auto: {} MB of RAM for the experts the prefill buffer pushes out ({} needed; past it a long prompt reads them from the model)", evict >> 20, want >> 20);
+                        }
+                        if !c.keep_evicted(&*gpu, evict) {
+                            crate::say!("--chunk auto: no {} MB of RAM for the experts the prefill buffer pushes out; they are read again from the model", evict >> 20);
+                        }
+                        crate::say!("--chunk auto: arena {} MB of VRAM (expert pool {} MB; {} MB kept for the attention buffers of a deep pass), host cache {} MB of RAM reserved; process RAM {} MB, VRAM {} MB free",
+                            a.len() >> 20, c.slot_bytes_total() >> 20, att_reserve >> 20, evict >> 20,
+                            crate::memory::process_ram().map_or(0, |b| b >> 20), (&*gpu).mem_info()?.0 >> 20);
+                        arena_cache = Some(c);
+                        pf_arena = Some(a);
+                    }
+                    Err(e) => crate::say!("--chunk auto: {e:#}; the prefill buffer gets its own VRAM"),
+                },
+                Err(e) => crate::say!("--chunk auto: no single {} MB block for the expert arena ({e:#}); the prefill buffer gets its own VRAM", arena_bytes >> 20),
+            }
+        }
+        let pf = if chunk > 0 && m.loras.is_empty() {
+            let slab = match &pf_arena {
+                // At the arena's top: the pools are packed from its start, and `fit_below` moves this boundary.
+                Some(a) => Buf::new(a.addr() + a.len() as u64 - pf_slab_rest as u64, pf_slab_rest, a.clone()),
+                None => gpu.zeros::<u8>(prefill::Scratch::slab_bytes(m, pf_min))?,
+            };
+            Some(prefill::Scratch::with_slab(m, &*gpu, pf_min, slab)?)
+        } else { None };
+        let pf_rows = if auto.is_some() { pf_max } else { pf.as_ref().map_or(0, |p| p.chunk) };
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
-            let rows = pf.as_ref().map_or(0, |p| p.chunk.next_multiple_of(64));
+            let rows = pf_rows.next_multiple_of(64);
             let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
             Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(TMAX * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
@@ -1185,8 +1281,8 @@ impl<'a> GpuModel<'a> {
         let bt = match &pf {
             Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() => {
                 // ponytail: 128 rows a forward, the size of the CUDA argmax scratch; split the argmax to go past it.
-                let cap = ns.min(p.chunk).min(128);
-                let rows = p.chunk;
+                let cap = ns.min(pf_rows).min(128);
+                let rows = pf_rows;
                 Some(Batch { dense, cap, rows, step: gpu.zeros::<i32>(2 * rows)?, kvt: gpu.zeros::<u64>(layers.len() * 2 * rows)?, logits: gpu.zeros::<f32>(if last { cap * c.n_vocab } else { 1 })?,
                              amax: gpu.zeros::<i32>(cap)?, attp: gpu.zeros::<f32>(cap * c.n_head * ATT_SPLITS * (c.head_dim + 2))? })
             }
@@ -1195,7 +1291,7 @@ impl<'a> GpuModel<'a> {
         let mut ext_draft = if k > 0 && last && ns == 1 && m.draft_model.is_some() {
             let dm = m.draft_model.as_deref().unwrap();
             let d_gpu = gpu.share()?;
-            let mut dg = Self::load_part(dm, d_gpu, ctx, chunk, vram_margin, 0, 0..dm.cfg.n_layer, 1)?;
+            let mut dg = Self::load_part(dm, d_gpu, ctx, chunk, vram_margin, 0, 0..dm.cfg.n_layer, 1, None)?;
             dg.graph_tag = 1u64 << 62;
             if dg.saved.is_empty() {
                 dg.saved = alloc_saved(&*dg.gpu, &dg.layers, false)?;
@@ -1221,7 +1317,9 @@ impl<'a> GpuModel<'a> {
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
-        let cache = if c.is_moe() {
+        let mut cache = if let Some(c) = arena_cache {
+            Some(c)
+        } else if c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
             let budget = match std::env::var("STRATA_EXPERT_MB")
@@ -1236,6 +1334,9 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
+        // `--chunk auto`: the scratch frees VRAM after every prompt, and the cache grows back into it. Without this the
+        // cache would never pass the slot count it loaded with.
+        if let Some(cache) = cache.as_mut().filter(|_| auto.is_some()) { cache.uncap(); }
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`,
         // HIP only) lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned
         // ring, which held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load.
@@ -1290,7 +1391,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto: auto.map(|_| PfAuto { min: pf_min, max: pf_max }), pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage })
     }
 
@@ -1407,6 +1508,8 @@ impl<'a> GpuModel<'a> {
         }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
+        // `--chunk auto`: the image rows go in forwards of up to a chunk, so the buffer must cover the prompt first.
+        self.pf_grow(p.ids.len())?;
         let keys = p.cache_keys(hashes);
         let reused = self.cache_begin(&keys, keep)?;
         if keep > reused {
@@ -1416,6 +1519,9 @@ impl<'a> GpuModel<'a> {
         }
         let logits = self.prefill_image_range(p, embs, reused.max(keep), p.ids.len(), between)?;
         self.rope_offset = p.next_position - self.pos as i32;
+        // `--chunk auto`: the image prompt is done; the buffer's VRAM goes back to the expert cache.
+        self.pf_end()?;
+        self.adapt_experts()?;
         Ok((logits, reused))
     }
 
@@ -1664,14 +1770,18 @@ impl<'a> GpuModel<'a> {
         while let Some(g) = part {
             if let Some(cache) = g.cache.as_mut() {
                 let keep = reserve.unwrap_or(g.vram_margin);
-                g.gpu.sync_freed()?;
-                let before = cache.slot_bytes_total();
-                let want = (before + g.gpu.mem_info()?.0).saturating_sub(keep);
-                if cache.resize(g.m, &*g.gpu, want)? {
-                    g.gpu.graph_clear()?;
+                // With the arena the split between the expert pool and the prefill slab is fixed at the load: the pool
+                // is a view of it, and a resize would allocate another one beside it.
+                if g.pf_arena.is_none() {
                     g.gpu.sync_freed()?;
-                    crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free",
-                        before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1, g.gpu.mem_info()?.0 >> 20);
+                    let before = cache.slot_bytes_total();
+                    let want = (before + g.gpu.mem_info()?.0).saturating_sub(keep);
+                    if cache.resize(g.m, &*g.gpu, want)? {
+                        g.gpu.graph_clear()?;
+                        g.gpu.sync_freed()?;
+                        crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free",
+                            before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1, g.gpu.mem_info()?.0 >> 20);
+                    }
                 }
                 let free = g.gpu.mem_info()?.0;
                 devices.push(serde_json::json!({"reserve_mib": keep >> 20, "expert_slots": cache.slots(),
@@ -1686,6 +1796,105 @@ impl<'a> GpuModel<'a> {
         Ok(serde_json::json!({"status": "ok", "reserve_mib": reserve.map(|r| r >> 20), "expert_slots": slots,
             "expert_slots_full": full_slots, "expert_cache_mib": bytes >> 20, "expert_cache_full_mib": full_bytes >> 20,
             "vram_free_mib": free_min >> 20, "devices": devices}))
+    }
+
+    /// `--chunk auto`: the bounds the model loaded with (small at rest, the largest the VRAM allows), else None.
+    pub fn pf_chunk_bounds(&self) -> Option<(usize, usize)> { self.pf_auto.map(|a| (a.min, a.max)) }
+    /// Tokens the prefill buffer holds now (0 without one).
+    pub fn pf_chunk(&self) -> usize { self.pf.as_ref().map_or(0, |p| p.chunk) }
+    /// Rows the buffers sized by the chunk must hold (the scratch, the QSA mask, `bt`'s tables).
+    pub(super) fn pf_rows_max(&self) -> usize {
+        self.pf_auto.map_or_else(|| self.pf.as_ref().map_or(0, |p| p.chunk), |a| a.max)
+    }
+
+    /// `--chunk auto`: give each part's prefill buffer `chunk` tokens and its expert cache what the VRAM leaves. The
+    /// old buffer is freed first, so the cache is resized within the space it gives back; the cache keeps the hottest
+    /// experts by the routing counts, so the reply's set comes back first. The decode graphs hold the old pool
+    /// addresses and are cleared when the slots moved.
+    fn pf_set(&mut self, chunk: usize) -> anyhow::Result<()> {
+        let mut part = Some(self);
+        while let Some(q) = part {
+            if q.pf.as_ref().map(|p| p.chunk) == Some(chunk) { part = q.next.as_deref_mut(); continue; }
+            let t0 = std::time::Instant::now();
+            q.gpu.sync()?;
+            q.pf = None;
+            // The arena: the slab takes the pools' tail (whole pools go to host memory), so the experts that stay never
+            // leave VRAM: no copy, no read of the model.
+            if let (Some(arena), Some(cache)) = (q.pf_arena.as_ref(), q.cache.as_mut()) {
+                let end = arena.addr() + arena.len() as u64;
+                let limit = end.saturating_sub(prefill::Scratch::slab_bytes(q.m, chunk) as u64);
+                let (pools_end, moved) = cache.fit_below(&*q.gpu, limit)?;
+                if moved { q.gpu.graph_clear()?; }
+                let avail = (end - pools_end) as usize;
+                // The host cache holds one slot an expert: if it cannot cover this chunk, the buffer takes what fits.
+                let chunk = if avail < prefill::Scratch::slab_bytes(q.m, chunk) {
+                    let min = q.pf_auto.map_or(chunk, |a| a.min);
+                    let fit = prefill::Scratch::fit_chunk(q.m, avail, min, chunk);
+                    crate::say!("prefill buffer: {chunk} tokens needs {} MB, the host cache's free slots cover {} MB; using {fit} tokens", prefill::Scratch::slab_bytes(q.m, chunk) >> 20, avail >> 20);
+                    fit
+                } else { chunk };
+                let view = Buf::new(pools_end, avail, arena.clone());
+                q.pf = Some(prefill::Scratch::with_slab(q.m, &*q.gpu, chunk, view)?);
+                crate::say!("prefill buffer: {chunk} tokens, {} MB at {:#x} (mod 4096: {}); expert slots {}; VRAM {} MB free, process RAM {} MB ({:.0} ms)",
+                    (end - pools_end) >> 20, pools_end, pools_end % 4096, cache.slots(), q.gpu.mem_info()?.0 >> 20,
+                    crate::memory::process_ram().map_or(0, |b| b >> 20), t0.elapsed().as_secs_f64() * 1e3);
+                part = q.next.as_deref_mut();
+                continue;
+            }
+            q.gpu.sync_freed()?;
+            // What the cache may keep: the VRAM the cache itself holds plus the free one, less the margin and the
+            // buffer about to be allocated (the old buffer is gone already, so `free` has it back).
+            let slots0 = q.cache.as_ref().map_or(0, |c| c.slots());
+            let before = q.cache.as_ref().map_or(0, |c| c.slot_bytes_total());
+            let mut budget = (before + q.gpu.mem_info()?.0).saturating_sub(q.vram_margin).saturating_sub(prefill::Scratch::bytes_for(q.m, chunk));
+            let mut scratch = None;
+            for attempt in 0..4 {
+                if let Some(cache) = q.cache.as_mut() {
+                    if cache.resize(q.m, &*q.gpu, budget)? { q.gpu.graph_clear()?; }
+                }
+                q.gpu.sync_freed()?;
+                match prefill::Scratch::new(q.m, &*q.gpu, chunk) {
+                    Ok(s) => { scratch = Some(s); break }
+                    // The driver reports more free memory than it will allocate: the cache gives a tenth back, retry.
+                    Err(e) if attempt < 3 && q.cache.is_some() => {
+                        crate::say!("prefill buffer of {chunk} tokens: {e:#}; giving the expert cache {} MB back to try again", budget / 10 >> 20);
+                        budget -= budget / 10;
+                    }
+                    Err(e) => return Err(e).with_context(|| format!("prefill buffer of {chunk} tokens")),
+                }
+            }
+            let Some(s) = scratch else { anyhow::bail!("prefill buffer of {chunk} tokens: no VRAM left after four tries") };
+            q.pf = Some(s);
+            crate::say!("prefill buffer: {chunk} tokens, {} MB; expert slots {slots0} -> {}; {} MB of VRAM free ({:.0} ms)",
+                prefill::Scratch::bytes_for(q.m, chunk) >> 20, q.cache.as_ref().map_or(0, |c| c.slots()),
+                q.gpu.mem_info()?.0 >> 20, t0.elapsed().as_secs_f64() * 1e3);
+            part = q.next.as_deref_mut();
+        }
+        Ok(())
+    }
+
+    /// `--chunk auto`: give the prefill buffer room for a prompt of `tokens` tokens. It only grows here: the pieces of
+    /// one request (`prefill_cached` runs the system prompt, the history and the new turn separately) may come in any
+    /// size order, and the end of the request puts the buffer back (`pf_end`).
+    ///
+    /// The whole prompt runs in one pass up to `STRATA_CHUNK_MAX`; only a longer one is split, and then into equal
+    /// passes. One pass restages the experts it misses once instead of once a pass, and it evicts no more slots than
+    /// the rows it holds (`Scratch::slab_bytes`, ~276 KB a token): a pass the VRAM cannot hold is the only reason to
+    /// split. Equal passes keep the split even, since a short tail pass pays a restaging of its own for a few rows.
+    pub(super) fn pf_grow(&mut self, tokens: usize) -> anyhow::Result<()> {
+        let Some((min, max)) = self.pf_chunk_bounds() else { return Ok(()) };
+        if tokens <= self.pf_chunk() { return Ok(()) }
+        let passes = tokens.div_ceil(max).max(1);
+        let want = tokens.div_ceil(passes).next_multiple_of(256).min(max);
+        self.pf_set(want.max(min))
+    }
+
+    /// `--chunk auto`: the prompt is done. The buffer goes back to its resting size and the expert cache takes the
+    /// VRAM back, so the reply and the next short request run with every expert slot the model's VRAM allows.
+    pub fn pf_end(&mut self) -> anyhow::Result<()> {
+        let Some((min, _)) = self.pf_chunk_bounds() else { return Ok(()) };
+        if self.pf_chunk() > min { self.pf_set(min)?; }
+        Ok(())
     }
 
     /// The part that computes the logits.

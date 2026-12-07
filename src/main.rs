@@ -34,9 +34,37 @@ fn range(lo: f32, hi: f32, open: bool) -> impl Fn(&str) -> Result<f32, String> +
     }
 }
 
+/// `--chunk`: a fixed token count, or `auto`. Under `auto` the prefill buffer is sized per prompt: the expert pools own
+/// the VRAM at rest, the buffer takes the top of the same allocation for the prompt's tokens (the coldest slots go to
+/// host memory and come back over PCIe), and the pools take it back as the prompt ends. `STRATA_CHUNK_MIN` (256 by
+/// default) is the chunk the model rests with, `STRATA_CHUNK_MAX` (16384) the most a pass may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkArg { Auto, Fixed(usize) }
+
+impl std::str::FromStr for ChunkArg {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("auto") { return Ok(ChunkArg::Auto); }
+        s.parse::<usize>().map(ChunkArg::Fixed).map_err(|_| format!("`{s}`: expected a token count or `auto`"))
+    }
+}
+
+/// The chunk `--chunk auto` rests with: `STRATA_CHUNK_MIN` (256 by default). Nothing runs through the buffer at rest,
+/// so it is only the layout of the smallest pass (105 MB), and every byte it does not need stays with the expert pool.
+/// Prompts longer than this grow the buffer for their own run.
+fn auto_min_chunk(ctx: usize) -> usize {
+    std::env::var("STRATA_CHUNK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(256).min(ctx.max(64))
+}
+
+/// The largest chunk `--chunk auto` grows to: `STRATA_CHUNK_MAX`, 16384 by default. A prompt up to this many tokens
+/// runs in one pass; a longer one is split into equal passes of at most this many rows, so no short tail pass pays a
+/// restaging of its own for a few rows.
+fn auto_max_chunk() -> usize {
+    std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
+}
+
 #[derive(Args, Clone)]
-struct Engine {
-    /// Render the inline progress panel and live metrics instead of the default timestamped speed logs.
+struct Engine {    /// Render the inline progress panel and live metrics instead of the default timestamped speed logs.
     #[arg(long)]
     pretty: bool,
     /// Inline status refresh interval (100ms..=5s; default 500ms).
@@ -75,7 +103,7 @@ struct Engine {
     ctx: usize,
     /// Prefill chunk in tokens (GPU; 0 = token by token) [default: calibrated, else 4096].
     #[arg(long)]
-    chunk: Option<usize>,
+    chunk: Option<ChunkArg>,
     /// VRAM left free after placing expert layers, in MB. One value applies to every device; `512,256` gives one
     /// per device in `--device` order, and `0:512,1:256` gives one per GPU index.
     #[arg(long, default_value = "512", value_delimiter = ',')]
@@ -701,7 +729,7 @@ impl Engine {
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
         if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
-        if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
+        if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(ChunkArg::Fixed(n)); }
         if let Some(n) = num("parallel", 1, 255)? {
             // A load with several slots turned MTP off (`resolve_flags`); with one slot again it takes its default back.
             if e.parallel > 1 && n == 1 && v["mtp"].is_null() { e.mtp = None; }
@@ -763,10 +791,16 @@ impl Engine {
         }
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
+        let auto_given = self.chunk == Some(ChunkArg::Auto);
         let auto_chunk = self.chunk.is_none();
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
-        self.chunk.get_or_insert(get("chunk").unwrap_or(4096));
+        // `--chunk auto` rests at `STRATA_CHUNK_MIN`; the buffer of a prompt is sized from it at the request.
+        self.chunk = Some(match self.chunk {
+            Some(c) => c,
+            None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
+        });
+        if auto_given { self.chunk = Some(ChunkArg::Fixed(auto_min_chunk(self.ctx))); }
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
         let aux = self.aux_model_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let cal_mtp = get("mtp").filter(|_| v["aux"].as_str() == aux.as_deref());
@@ -800,8 +834,8 @@ impl Engine {
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
             };
-            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
+            say!("settings: ctx {}, kv {}, chunk {chunk}{} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
+            e.ctx, kv, if auto_given { " (auto)" } else { "" }, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
@@ -848,20 +882,24 @@ impl Engine {
             None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
         };
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
+        let auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk()));
         let mut bk = Some(bk);
         let mut g = loop {
-            match GpuModel::load_split_margins(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns) {
+            match GpuModel::load_split_margins(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto) {
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
                 Err(e) if auto_chunk && self.chunk() > 512 && vram_short(&e) => {
                     let half = self.chunk() / 2;
                     say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.chunk());
-                    self.chunk = Some(half);
+                    self.chunk = Some(ChunkArg::Fixed(half));
                     bk = Some(backend::open_all(self.backend.as_deref(), &self.device)?);
                 }
                 r => break r.context(LOAD_HINT)?,
             }
         };
+        if let (true, Some((min, max))) = (auto_given, g.pf_chunk_bounds()) {
+            say!("prefill chunk: auto, {min} tokens at rest and up to {max} for a prompt (STRATA_CHUNK_MIN/MAX bound it)");
+        }
         if ngram_cfg.is_enabled() && self.parallel <= 1 {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
             g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
@@ -902,7 +940,9 @@ impl Engine {
             last_n: self.penalty_last_n, dry_mult: self.dry_multiplier,
             dry_base: self.dry_base, dry_allowed: self.dry_allowed_length, ..Sampler::greedy() }
     }
-    fn chunk(&self) -> usize { self.chunk.unwrap_or(4096) }
+    fn chunk(&self) -> usize {
+        match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Auto) => auto_min_chunk(self.ctx), None => 4096 }
+    }
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
@@ -2467,6 +2507,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine } => {
             rusting_strata::update::notice();
+            // Memory over time in the log: process working set and commit, the system's free RAM (`STRATA_MEM_LOG`
+            // in milliseconds, 0 turns it off).
+            rusting_strata::memory::mem_log_start(std::env::var("STRATA_MEM_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(500));
             let (interval, pretty, graph) = engine.status_options()?;
             let _server_status = term::server_status(interval, pretty, graph);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
@@ -4479,8 +4522,9 @@ impl Serving {
                     // Between two prefill forwards the decoding slots run for as long as the forward before took, so
                     // long prompts share the GPU with them evenly instead of stalling them.
                     // ponytail: an even share; weigh it (or cap the prompt's chunk) if first-token time matters more.
-                    let (started, mut t0) = (Instant::now(), Instant::now());
+                    let started = Instant::now();
                     let res: Vec<anyhow::Result<(Vec<f32>, usize)>> = {
+                        let mut t0 = Instant::now();
                         let mut between = |g: &mut GpuModel| {
                             let end = Instant::now() + t0.elapsed();
                             while s.decoding() > 0 && Instant::now() < end {
@@ -4515,6 +4559,8 @@ impl Serving {
                             }
                         }
                     };
+                    // A prompt that failed still gives the buffer's VRAM back to the expert cache.
+                    if res.iter().any(|r| r.is_err()) { if let Err(e) = g.pf_end() { say!("prefill buffer: {e:#}"); } }
                     for ((sl, c), r) in adm.into_iter().zip(res) {
                         let (Job::Chat { owner, back, .. } | Job::Image { owner, back, .. }) = c else { unreachable!() };
                         (s.held[sl], s.who[sl]) = (r.is_ok(), owner);
@@ -4906,7 +4952,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let efforts = s.stats.lock().unwrap().efforts.clone();
             let models: Vec<_> = s.models().into_iter().map(|(id, p, n)| json!({"id": id, "bytes": n, "image": e.mmproj_for(&p).is_some(), "loaded": l.as_ref().is_some_and(|l| l.path == p) || asleep.as_ref() == Some(&p)})).collect();
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
-            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": e.chunk,
+            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": e.chunk(),
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,

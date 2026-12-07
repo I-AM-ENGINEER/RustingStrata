@@ -294,6 +294,9 @@ impl Gpu {
 
     fn moe_rounds(&self, blas: &ffi::Blas, ty: GgmlType, rows: usize, cols: usize, ex: &[(u64, usize, usize)],
                   x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        fn bucket(p: usize) -> usize {
+            [8, 16, 24, 32, 48, 64, 96, 128, 192, 256].into_iter().find(|&b| p <= b).unwrap_or(p.next_multiple_of(32))
+        }
         let plan = self.moe_plan(rows, cols, ex.iter().map(|e| e.2).max().unwrap_or(1));
         let mut items: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(ex.len() * 2);
         for &(w, m0, cnt) in ex {
@@ -305,7 +308,7 @@ impl Gpu {
                 c -= s;
             }
         }
-        items.sort_by_key(|it| it.3);
+        items.sort_by_key(|it| bucket(it.3));
         let n = items.len();
         anyhow::ensure!(n <= MOE_ITEMS_MAX, "moe_rounds: {n} items");
         if *MOE_STATS && MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200 < 6 {
@@ -322,9 +325,9 @@ impl Gpu {
         let b_max = (*MOE_BATCH).min(n).min(w_items);
         let row_cap = (MOE_C_BYTES / (rows * 2)).max(64);
         let round = |i: usize| {
-            let p = items[i].3;
+            let p = bucket(items[i].3);
             let mut b = 1;
-            while i + b < n && b < b_max && items[i + b].3 == p && b < row_cap / p { b += 1; }
+            while i + b < n && b < b_max && bucket(items[i + b].3) == p && b < row_cap / p { b += 1; }
             (b, p)
         };
         let (mut x_cap, mut c_cap) = (0usize, 0usize);
@@ -338,11 +341,12 @@ impl Gpu {
         let w_buf = self.blas_buf(&self.blas_w, b_max * rows * cols * 2)?;
         let xp = self.blas_buf(&self.blas_x, x_cap)?;
         let c = self.blas_buf(&self.blas_y, c_cap)?;
+        let cur = MOE_CALL_CUR.load(std::sync::atomic::Ordering::Relaxed);
+        let prof = *MOE_PROF && MOE_PROF_DONE.load(std::sync::atomic::Ordering::Relaxed) == 0 && cur >= *MOE_PROF_AT && cur < *MOE_PROF_AT + *MOE_PROF_N;
         let mut i = 0;
         while i < n {
             let (b, p) = round(i);
             let (m0, cnt) = (m0p + (8 * i) as u64, cntp + (8 * i) as u64);
-            let prof = *MOE_PROF && MOE_CALL_CUR.load(std::sync::atomic::Ordering::Relaxed) < 3;
             let one = |g: &Gpu| -> anyhow::Result<()> {
                 let t0 = std::time::Instant::now();
                 if prof { g.sync()?; }
@@ -375,6 +379,14 @@ impl Gpu {
                 return Err(e);
             }
             i += b;
+        }
+        if prof {
+            if cur + 1 == *MOE_PROF_AT + *MOE_PROF_N { MOE_PROF_DONE.store(1, std::sync::atomic::Ordering::Relaxed); }
+            if let Ok(mut m) = MOE_PROF_SEC.lock() {
+                crate::say!("moe prof call {cur} {rows}x{cols}: {} experts, {} rows, conv+gather {:.2} ms, batched GEMM {:.2} ms, scatter {:.2} ms, {} rounds",
+                            ex.len(), ex.iter().map(|e| e.2).sum::<usize>(), m[0], m[1], m[2], m[3]);
+                *m = [0.0; 4];
+            }
         }
         Ok(())
     }
@@ -413,39 +425,103 @@ impl Gpu {
         let blas = self.blas.as_ref().unwrap();
         let (rows, n) = (pos + t, nkv * hd);
         let nhg = nh / nkv;
-        let kv_bytes = rows * n * 2;
+        let kb0 = (*ATT_FA_KB).clamp(256, rows.max(256));
+        let rp = rows.div_ceil(kb0) * kb0;
+        let kv_bytes = rp * n * 2;
         let k16 = self.blas_buf(&self.att_kv, 2 * kv_bytes)?;
         let v16 = k16 + kv_bytes as u64;
         launch!(self, "kv_to_h", cfg(((rows * n / 8).div_ceil(256) as u32, 1), 256, 0),
                 kc, vc, k16, v16, rows as i32, n as i32, hd as i32);
+        if rp > rows {
+            self.hip.check(unsafe { (self.hip.memset_async)((v16 + (rows * n * 2) as u64) as *mut c_void, 0,
+                                                           (rp - rows) * n * 2, self.stream) }, "hipMemsetAsync")?;
+        }
         let q16 = self.blas_buf(&self.att_q, t * nh * hd * 2)?;
         launch!(self, "q_to_hg", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
                 q, q16, t as i32, nh as i32, nhg as i32, hd as i32, scale);
-        let ncol = t * nhg;
-        let kb = (*ATT_FA_KB).clamp(256, rows.max(256));
+        let qb1 = (*ATT_FA_QB).min(t).max(8);
+        let kb = kb0;
+        let ncol = qb1 * nhg;
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::say!("attention: tiled path, {} queries x {} columns, {} keys a tile", t, ncol, kb));
+        }
         let s = self.blas_buf(&self.att_s, kb * ncol * 2)?;
-        let acc = self.blas_buf(&self.att_acc, t * nh * hd * 4)?;
+        let acc = self.blas_buf(&self.att_acc, t * nh * hd * 2)?;
         let inv = self.blas_buf(&self.att_inv, t * nh * 8)?;
         let srun = inv + (t * nh * 4) as u64;
+        if *GEMM_TEST2 && pos > 4096 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let run = |a: u64, bq: u64, c: u64| {
+                    let one = || blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, kb, ncol, hd, 1.0, a, n, bq, hd, 0.0, c, kb);
+                    let _ = one();
+                    let _ = self.sync();
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..5 { let _ = one(); }
+                    let _ = self.sync();
+                    t0.elapsed().as_secs_f64() * 1e3 / 5.0
+                };
+                let fl = 2.0 * (kb * ncol * hd) as f64 / 1e12;
+                let ms = run(k16, q16, s);
+                crate::say!("gemm mid-run, engine buffers ({kb}x{ncol}x{hd}): {ms:.3} ms, {:.2} TFLOPS", fl / (ms * 1e-3));
+                let (fa, fb, fc) = (self.alloc(512 * kb * 2).unwrap(), self.alloc(hd * ncol * 2).unwrap(), self.alloc(kb * ncol * 2).unwrap());
+                let ms = run(fa.addr(), fb.addr(), fc.addr());
+                crate::say!("gemm mid-run, fresh buffers: {ms:.3} ms, {:.2} TFLOPS", fl / (ms * 1e-3));
+            });
+        }
+        let mut q0 = 0;
+        while q0 < t {
+        let b = qb1.min(t - q0);
+        let nc = b * nhg;
         for g in 0..nkv {
             let mut k0 = 0;
-            while k0 < rows && k0 < pos + t {
-                let kt = kb.min(rows - k0);
-                let ago = ((g * t * nhg) * hd * 4) as u64;
-                let aro = ((g * t * nhg) * 4) as u64;
-                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, kt, ncol, hd, 1.0,
+            while k0 < rp {
+                let kt = kb;
+                let ago = (((g * t + q0) * nhg) * hd * 2) as u64;
+                let aro = (((g * t + q0) * nhg) * 4) as u64;
+                let pr = *ATT_PROF;
+                let t0 = std::time::Instant::now();
+                if pr { self.sync()?; }
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, kt, nc, hd, 1.0,
                                      k16 + ((k0 * n + g * hd) * 2) as u64, n,
-                                     q16 + ((g * t * nhg) * hd * 2) as u64, hd, 0.0, s, kt)?;
-                launch!(self, "att_tile_softmax", cfg((ncol as u32, 1), 256, 0),
-                        s, acc + ago, inv + aro, srun + aro, kt as i32, ncol as i32, k0 as i32, pos as i32,
-                        nhg as i32, hd as i32, qm, mw as i32);
-                blas.gemm_ex_f16_f32(ffi::BLAS_OP_N, ffi::BLAS_OP_N, hd, ncol, kt, 1.0,
+                                     q16 + (((g * t + q0) * nhg) * hd * 2) as u64, hd, 0.0, s, kt)?;
+                if pr { self.sync()?; }
+                let t1 = std::time::Instant::now();
+                launch!(self, "att_tile_softmax", cfg((nc as u32, 1), 256, 0),
+                        s, acc + ago, inv + aro, srun + aro, kt as i32, nc as i32, k0 as i32, pos as i32,
+                        q0 as i32, nhg as i32, hd as i32, qm, mw as i32);
+                if pr { self.sync()?; }
+                let t2 = std::time::Instant::now();
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_N, ffi::BLAS_OP_N, hd, nc, kt, 1.0,
                                      v16 + ((k0 * n + g * hd) * 2) as u64, n, s, kt, 1.0, acc + ago, hd)?;
+                if pr {
+                    self.sync()?;
+                    let t3 = std::time::Instant::now();
+                    if let Ok(mut m) = ATT_PROF_MS.lock() {
+                        m[0] += t1.duration_since(t0).as_secs_f64() * 1e3;
+                        m[1] += t2.duration_since(t1).as_secs_f64() * 1e3;
+                        m[2] += t3.duration_since(t2).as_secs_f64() * 1e3;
+                        m[3] += kt as f64 * nc as f64 * hd as f64 * 2.0 / 1e9;
+                    }
+                }
                 k0 += kt;
             }
         }
+        q0 += b;
+        }
         launch!(self, "att_out", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
                 out, acc, srun, qg, t as i32, nh as i32, nhg as i32, hd as i32);
+        if *ATT_PROF {
+            let n = ATT_PROF_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10;
+            if n == 9 {
+                if let Ok(mut m) = ATT_PROF_MS.lock() {
+                    crate::say!("att prof (10 calls, t={t} pos={pos}): qk {:.0} ms, softmax {:.0} ms, pv {:.0} ms, {:.0} GFLOP",
+                                m[0], m[1], m[2], m[3]);
+                    *m = [0.0; 5];
+                }
+            }
+        }
         Ok(())
     }
 
@@ -557,7 +633,7 @@ impl Gpu {
         hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
         let mut dev: *mut c_void = std::ptr::null_mut();
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
-        let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
+        let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new(), pool: CopyPool::new() };
         let pci = hip.pci_bus_id(device as i32);
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
@@ -567,6 +643,21 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
+        if let (Some(b), true) = (blas.as_ref(), std::env::var_os("STRATA_GEMM_TEST").is_some()) {
+            // The same shape the tiled attention asks for, measured in this process on this stream.
+            let (m, n, k) = (4096usize, 8192usize, 256usize);
+            let ra = alloc_raw(&hip, 512 * m * 2)?;
+            let rb = alloc_raw(&hip, 256 * n * 2)?;
+            let rc = alloc_raw(&hip, m * n * 2)?;
+            let one = || b.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, m, n, k, 1.0, ra.addr(), 512, rb.addr(), 256, 0.0, rc.addr(), m);
+            one()?; one()?;
+            hip.check(unsafe { (hip.stream_sync)(stream) }, "sync")?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..5 { one()?; }
+            hip.check(unsafe { (hip.stream_sync)(stream) }, "sync")?;
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+            crate::say!("gemm test: {ms:.2} ms a call, {:.2} TFLOPS", 2.0 * (m * n * k) as f64 / (ms * 1e-3) / 1e12);
+        }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), att_acc: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default() })
     }
@@ -630,7 +721,7 @@ impl Gpu {
                 let (_, _, ev) = g.busy.pop_front().unwrap();
                 self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
             }
-            unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), g.host.add(a), c.len()) };
+            g.pool.copy(c.as_ptr(), unsafe { g.host.add(a) }, c.len());
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + (off + i * RING) as u64) as *mut c_void,
                                                      g.host.add(a) as *const c_void, c.len(), ffi::MEMCPY_H2D, stream) };
             self.hip.check(r, "hipMemcpyAsync(htod ring)")?;
@@ -851,6 +942,90 @@ struct Staging {
     host: *mut u8,
     head: usize,
     busy: VecDeque<(usize, usize, Event)>,
+    pool: CopyPool,
+}
+
+/// A copy through the ring on every core at once: one thread's memcpy runs at ~9 GB/s, and prefill's expert staging
+/// waited on it behind each group's GEMMs.
+struct CopyPool {
+    shared: std::sync::Arc<CopyShared>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    workers: usize,
+}
+
+struct CopyShared {
+    job: Mutex<Option<CopyPart>>,
+    wake: std::sync::Condvar,
+    dead: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone)]
+struct CopyPart {
+    src: usize,
+    dst: usize,
+    len: usize,
+    parts: usize,
+    taken: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CopyPool {
+    fn new() -> CopyPool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let workers = std::thread::available_parallelism().map_or(3, |n| n.get().saturating_sub(1).min(7));
+        let shared = std::sync::Arc::new(CopyShared { job: Mutex::new(None), wake: std::sync::Condvar::new(), dead: AtomicBool::new(false) });
+        let threads = (0..workers).map(|_| {
+            let shared = shared.clone();
+            std::thread::spawn(move || loop {
+                let job = {
+                    let mut j = shared.job.lock().unwrap();
+                    loop {
+                        if shared.dead.load(Ordering::Acquire) { return; }
+                        if let Some(job) = j.clone() { break job; }
+                        j = shared.wake.wait(j).unwrap();
+                    }
+                };
+                CopyPool::take(&shared, job);
+            })
+        }).collect();
+        CopyPool { shared, threads, workers }
+    }
+
+    fn take(shared: &CopyShared, job: CopyPart) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let i = job.taken.fetch_add(1, Relaxed);
+        if i >= job.parts { return; }
+        if i + 1 == job.parts { *shared.job.lock().unwrap() = None; }
+        let (a, b) = (job.len * i / job.parts, job.len * (i + 1) / job.parts);
+        unsafe { std::ptr::copy_nonoverlapping((job.src as *const u8).add(a), (job.dst as *mut u8).add(a), b - a) };
+        job.finished.fetch_add(1, AcqRel);
+    }
+
+    fn copy(&self, src: *const u8, dst: *mut u8, len: usize) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if len < 4 << 20 {
+            return unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        }
+        let parts = self.workers + 1;
+        let job = CopyPart { src: src as usize, dst: dst as usize, len, parts, taken: Default::default(), finished: Default::default() };
+        *self.shared.job.lock().unwrap() = Some(job.clone());
+        self.shared.wake.notify_all();
+        let i = job.taken.fetch_add(1, Relaxed);
+        if i + 1 == job.parts { *self.shared.job.lock().unwrap() = None; }
+        if i < job.parts {
+            let (a, b) = (len * i / parts, len * (i + 1) / parts);
+            unsafe { std::ptr::copy_nonoverlapping(src.add(a), dst.add(a), b - a) };
+        }
+        while job.finished.load(Acquire) < job.parts - 1 { std::hint::spin_loop(); }
+    }
+}
+
+impl Drop for CopyPool {
+    fn drop(&mut self) {
+        self.shared.dead.store(true, std::sync::atomic::Ordering::Release);
+        self.shared.wake.notify_all();
+        for th in self.threads.drain(..) { let _ = th.join(); }
+    }
 }
 
 impl Drop for Gpu {
@@ -882,13 +1057,19 @@ impl Drop for Event {
 /// Recorded graphs kept before a forward runs uncaptured (CUDA's cap, same reason).
 const GRAPHS_MAX: usize = 32;
 
+
 const RING: usize = 64 << 20;
 /// Mark events of the copy queue (`Gpu::mark`).
 const MARKS: usize = 64;
 
 static ATT_FA: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_ATT_FA").is_ok_and(|v| v != "0"));
 /// Keys a tiled-attention step keeps in the score block: the bound on that scratch, not on the query block.
-static ATT_FA_KB: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_ATT_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048));
+static GEMM_TEST2: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_GEMM_TEST").is_ok_and(|v| v == "2"));
+static ATT_FA_KB: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_ATT_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096));
+static ATT_FA_QB: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_ATT_FAQB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024));
+static ATT_PROF: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_ATT_PROF").is_ok());
+static ATT_PROF_MS: std::sync::Mutex<[f64; 5]> = std::sync::Mutex::new([0.0; 5]);
+static ATT_PROF_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ATT_QB: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_ATT_QB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024));
 static ATT_S_BYTES: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_ATT_S_MB").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20).unwrap_or(768 << 20));
 static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -908,7 +1089,10 @@ static DENSE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
 static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
 static MOE_PROF: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_PROF").is_ok());
+static MOE_PROF_AT: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_MOE_PROF_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+static MOE_PROF_N: LazyLock<usize> = LazyLock::new(|| std::env::var("STRATA_MOE_PROF_N").ok().and_then(|v| v.parse().ok()).unwrap_or(22));
 static MOE_PROF_SEC: std::sync::Mutex<[f64; 4]> = std::sync::Mutex::new([0.0; 4]);
+static MOE_PROF_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MOE_NCALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MOE_CALL_CUR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -984,6 +1168,36 @@ fn wmma_arch(arch: &str) -> bool {
     ARCHS.contains(&arch.split(':').next().unwrap_or(arch))
 }
 
+impl Gpu {
+    /// Page-lock `data` so the DMA reads and writes it in place. A read-only registration is tried first where that
+    /// flag means something (the model file is mapped read-only); a HIP runtime without it rejects the call and the
+    /// range is registered read-write.
+    fn pin_range(&self, data: &[u8], read_only: bool) -> anyhow::Result<bool> {
+        const PAGE: usize = 4096;
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        if self.pinned.read().unwrap().iter().any(|&(s, e, _)| s <= a && b <= e) { return Ok(true); }
+        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+        let mut flags = vec![ffi::HOST_REGISTER_PORTABLE];
+        if read_only { flags.insert(0, ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE) }
+        let mut last = 0;
+        for f in flags {
+            last = unsafe { (self.hip.host_register)(pa as *mut c_void, pb - pa, f) };
+            if last == ffi::HIP_SUCCESS {
+                // ROCm maps registered pages into the device's address space with or without hipHostRegisterMapped.
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                // Without a device address the range is not counted as registered: unregister it, the ring stages it.
+                if unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } != ffi::HIP_SUCCESS {
+                    unsafe { (self.hip.host_unregister)(pa as *mut c_void) };
+                    return Ok(false);
+                }
+                self.pinned.write().unwrap().push((pa, pb, dev as u64));
+                return Ok(true);
+            }
+        }
+        self.hip.check(last, "hipHostRegister").map(|_| false)
+    }
+}
+
 impl Backend for Gpu {
     fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
                     x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
@@ -1001,13 +1215,6 @@ impl Backend for Gpu {
         let call = MOE_NCALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 120;
         MOE_CALL_CUR.store(call, std::sync::atomic::Ordering::Relaxed);
         let rr = self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act);
-        if *MOE_PROF && call == 3 {
-            if let Ok(mut m) = MOE_PROF_SEC.lock() {
-                crate::say!("moe prof ({}x{}, 3 matrices): conv+gather {:.0} ms, batched GEMM {:.0} ms, scatter {:.0} ms, {} rounds",
-                            rows, cols, m[0], m[1], m[2], m[3]);
-                *m = [0.0; 4];
-            }
-        }
         match rr {
             Ok(()) => Ok(()),
             Err(e) if MOE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
@@ -1040,28 +1247,10 @@ impl Backend for Gpu {
 
     /// `hipHostRegister` of the pages under `data`, read-only when the runtime takes that flag (the model file is
     /// mapped read-only).
-    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
-        const PAGE: usize = 4096;
-        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
-        if self.pinned.read().unwrap().iter().any(|&(s, e, _)| s <= a && b <= e) { return Ok(true); }
-        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
-        let mut last = 0;
-        for flags in [ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE, ffi::HOST_REGISTER_PORTABLE] {
-            last = unsafe { (self.hip.host_register)(pa as *mut c_void, pb - pa, flags) };
-            if last == ffi::HIP_SUCCESS {
-                // ROCm maps registered pages into the device's address space with or without hipHostRegisterMapped.
-                let mut dev: *mut c_void = std::ptr::null_mut();
-                // Without a device address the range is not counted as registered: unregister it, the ring stages it.
-                if unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } != ffi::HIP_SUCCESS {
-                    unsafe { (self.hip.host_unregister)(pa as *mut c_void) };
-                    return Ok(false);
-                }
-                self.pinned.write().unwrap().push((pa, pb, dev as u64));
-                return Ok(true);
-            }
-        }
-        self.hip.check(last, "hipHostRegister").map(|_| false)
-    }
+    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, true) }
+    /// The same for a range the device writes too (the expert cache's spills, which are read back the other way at the
+    /// end of the prompt): registering it read-only would bar the copies that fill it.
+    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, false) }
     /// `htod` from a range this registered reads `src` directly, without the ring.
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
@@ -1081,6 +1270,15 @@ impl Backend for Gpu {
         self.wait()?;
         let r = unsafe { (self.hip.memcpy)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
                                            ffi::MEMCPY_D2H) };
+        self.hip.check(r, "hipMemcpyAsync(dtoh)")
+    }
+
+    /// Queued on the compute stream, behind the copies this one must follow and ahead of the next sync: the expert
+    /// cache's spill runs a copy a slot, and a sync a copy cost more than the copy.
+    fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
+        let r = unsafe { (self.hip.memcpy_async)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
+                                                 ffi::MEMCPY_D2H, self.stream) };
         self.hip.check(r, "hipMemcpyAsync(dtoh)")
     }
 

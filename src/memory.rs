@@ -66,6 +66,58 @@ pub fn available_ram() -> Option<u64> {
     None
 }
 
+/// This process's memory: working set and commit charge (the numbers Task Manager shows), for the logs and `/stats`.
+pub fn process_mem() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Pmc {
+            cb: u32, faults: u32, peak_ws: usize, ws: usize, peak_pf: usize, pf: usize,
+            peak_paged: usize, paged: usize, peak_np: usize, np: usize, pagefile: usize, peak_pagefile: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32GetProcessMemoryInfo(h: isize, m: *mut Pmc, cb: u32) -> i32;
+            fn GetCurrentProcess() -> isize;
+        }
+        let mut m = Pmc { cb: size_of::<Pmc>() as u32, faults: 0, peak_ws: 0, ws: 0, peak_pf: 0, pf: 0,
+            peak_paged: 0, paged: 0, peak_np: 0, np: 0, pagefile: 0, peak_pagefile: 0 };
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) } != 0 {
+            return Some((m.ws as u64, m.pagefile as u64));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // statm: size resident shared text lib data dt (in pages)
+        let m = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let rss: u64 = m.split_whitespace().nth(1)?.parse().ok()?;
+        return Some((rss * 4096, rss * 4096));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The RAM this process has committed, for the logs.
+pub fn process_ram() -> Option<u64> { process_mem().map(|(_, commit)| commit) }
+
+/// A line for the memory log: process working set and commit, the free and total system RAM.
+pub fn mem_log(tag: &str) -> String {
+    let (ws, commit) = process_mem().unwrap_or((0, 0));
+    let free = available_ram().unwrap_or(0);
+    let total = total_ram().unwrap_or(0);
+    format!("mem: process ws {} MB, commit {} MB; system RAM {} of {} MB free ({tag})",
+        ws >> 20, commit >> 20, free >> 20, total >> 20)
+}
+
+/// Log that line every `ms` milliseconds in the background (`STRATA_MEM_LOG`, 0 turns it off).
+pub fn mem_log_start(ms: u64) {
+    if ms == 0 { return }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        crate::say!("{}", mem_log("periodic"));
+    });
+}
+
 /// The memory limit of this process's cgroup: v2 `memory.max` of its own cgroup or one above it (a container sees
 /// its own as the root), else v1 `memory.limit_in_bytes`. `None` without a limit.
 #[cfg(target_os = "linux")]
