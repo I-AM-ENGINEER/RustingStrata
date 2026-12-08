@@ -9,8 +9,9 @@ use std::cell::OnceCell;
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
 use anyhow::Context;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 
 #[derive(Clone)]
 pub struct LoraEntry {
@@ -54,7 +55,14 @@ impl Model<'_> {
 }
 
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows>,
+             cache: Mutex<PleCache> }
+
+/// Decoded PLE rows of the hashes a run keeps asking for, a FIFO capped by `STRATA_PLE_CACHE_MB` (default 1024, 0
+/// off). A decode token hashes out 16 rows scattered over the whole table (an SSD read each, ~150 us measured),
+/// and a reply revisits its trigrams; the cached value is what `Tensor::row` produced for that row, so a hit is
+/// bit-identical to the uncached read.
+struct PleCache { map: HashMap<u64, Vec<f32>>, order: VecDeque<u64>, cap: usize }
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -521,7 +529,10 @@ impl<'a> Model<'a> {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
             });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct,
+                            cache: Mutex::new(PleCache { map: HashMap::new(), order: VecDeque::new(),
+                                                         cap: std::env::var("STRATA_PLE_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024) * (1 << 20)
+                                                               / (cfg.n_embd_ple * 4).max(1) }) };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
@@ -883,15 +894,46 @@ impl<'a> Model<'a> {
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
-        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
         // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
-        let mut buf = Vec::new();
-        for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
-            match direct.map(|f| f.read(*r as usize, &mut buf)) {
-                Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(*r as usize, e) }
-                None => table.row(*r as usize, e),
+        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
+        let mut miss = Vec::new();  // (row, hole in `out`) of the rows the cache does not hold
+        if let Some(ple) = self.ple.as_ref() {
+            let cache = ple.cache.lock().unwrap();
+            for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
+                match cache.map.get(r) {
+                    Some(v) => { e.copy_from_slice(v); }
+                    None => { e.fill(0.0); miss.push((*r, e.as_mut_ptr() as *mut f32 as usize)); }
+                }
             }
+        } else {
+            for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) { miss.push((*r, e.as_mut_ptr() as *mut f32 as usize)); }
+        }
+        if !miss.is_empty() {
+            // The misses read in parallel: a token's 16 rows scatter over the whole table, so their drive latencies
+            // queue up 16 deep when read one after another. The read bytes are the mapped ones, so the decoded row
+            // is bit-identical either way, and each miss lands in the cache for the runs that revisit it.
+            use rayon::prelude::*;
+            let (table, direct) = (&table, direct);
+            miss.par_iter().for_each(|&(r, ep)| {
+                let e = unsafe { std::slice::from_raw_parts_mut(ep as *mut f32, d) };
+                let mut buf = Vec::new();
+                match direct.map(|f| f.read(r as usize, &mut buf)) {
+                    Some(Ok(b)) => table.row_of(b, e),
+                    Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
+                    None => table.row(r as usize, e),
+                }
+                if let Some(ple) = self.ple.as_ref() {
+                    let mut cache = ple.cache.lock().unwrap();
+                    if cache.cap > 0 {
+                        cache.map.insert(r, e.to_vec());
+                        cache.order.push_back(r);
+                        while cache.map.len() > cache.cap {
+                            let old = cache.order.pop_front().unwrap();
+                            if cache.map.remove(&old).is_none() { cache.order.clear(); break }
+                        }
+                    }
+                }
+            });
         }
     }
 
