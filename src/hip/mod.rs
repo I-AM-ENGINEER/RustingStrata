@@ -935,7 +935,10 @@ static DENSE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
 static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
 static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const RING_MIN: usize = 256 << 10;
+/// `htod` copies at least this large go through the pinned ring. A pageable-source `hipMemcpyAsync` stages
+/// synchronously inside the call on Windows (measured: a 128 KB decode-token embed costs ~450 us there, a
+/// same-sized copy through the ring ~30 us), so the ring is the cheaper path for the per-token copies too.
+const RING_MIN: usize = if cfg!(windows) { 4 << 10 } else { 256 << 10 };
 
 fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
     let mut p: *mut c_void = std::ptr::null_mut();
