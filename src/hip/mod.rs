@@ -518,7 +518,7 @@ impl Gpu {
         hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
         let mut dev: *mut c_void = std::ptr::null_mut();
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
-        let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
+        let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new(), free: Vec::new() };
         let pci = hip.pci_bus_id(device as i32);
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
@@ -592,12 +592,16 @@ impl Gpu {
             while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
                 let (_, _, ev) = g.busy.pop_front().unwrap();
                 self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
+                g.free.push(ev);
             }
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), g.host.add(a), c.len()) };
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + (off + i * RING) as u64) as *mut c_void,
                                                      g.host.add(a) as *const c_void, c.len(), ffi::MEMCPY_H2D, stream) };
             self.hip.check(r, "hipMemcpyAsync(htod ring)")?;
-            let ev = Event::new(&self.hip)?;
+            let ev = match g.free.pop() {
+                Some(ev) => ev,
+                None => Event::new(&self.hip)?,
+            };
             ev.record(stream)?;
             g.busy.push_back((a, b, ev));
             g.head = b;
@@ -881,6 +885,9 @@ struct Staging {
     host: *mut u8,
     head: usize,
     busy: VecDeque<(usize, usize, Event)>,
+    /// Events of copies that completed, kept for the next copy: a create/destroy pair per `htod` is a driver
+    /// round trip on Windows, and decode pays two small copies a token.
+    free: Vec<Event>,
 }
 
 impl Drop for Gpu {
