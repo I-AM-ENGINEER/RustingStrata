@@ -46,7 +46,10 @@ fn moe_probe() {
         // `PROBE_Q8=1` runs only the dense Q8_0 shapes below.
         let only_q8 = std::env::var_os("PROBE_Q8").is_some();
         let moe: &[(GgmlType, usize, usize, bool)] = if only_q8 { &[] } else {
-            &[(GgmlType::Q4K, 512, 2048, true), (GgmlType::Q5K, 2048, 512, false), (GgmlType::Q6K, 2048, 512, false), (GgmlType::Q5K, 512, 2048, true)]
+            &[(GgmlType::Q4K, 512, 2048, true), (GgmlType::Q5K, 2048, 512, false), (GgmlType::Q6K, 2048, 512, false), (GgmlType::Q5K, 512, 2048, true),
+              // Qwen4-35B-A3B UD (Q2_K_XL) expert shapes: gate/up 512x2048 pairs and down 2048x512.
+              (GgmlType::IQ3XXS, 512, 2048, true), (GgmlType::IQ3S, 2048, 512, false), (GgmlType::IQ4XS, 2048, 512, false),
+              (GgmlType::IQ4XS, 512, 2048, true)]
         };
         for &(ty, rows, cols, pair) in moe {
             let mats = if pair { 2 } else { 1 };

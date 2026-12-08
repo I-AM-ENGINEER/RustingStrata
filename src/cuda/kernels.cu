@@ -1024,6 +1024,72 @@ template <> struct QR<13> {
         hi = (int)(((q1 >> (4 * h)) & 0x0F0F0F0Fu) | (((h1 >> bit) & 0x01010101u) << 4));
     }
 };
+template <> struct QR<10> {  // Q2_K: the d/m word at +80, the lane's scale byte, and its two payload words
+    static constexpr bool SPLIT = true;
+    u32 s, dm, q0, q1;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        int e = sub * 8, n = e >> 7, r = e & 127, j = r >> 5, r2 = r & 31;
+        s = p[n * 8 + j * 2 + (r2 >> 4)];
+        dm = ldu32(p + 80);
+        q0 = ldu32(p + 16 + 32 * n + r2);
+        q1 = ldu32(p + 20 + 32 * n + r2);
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const {
+        int j = (sub * 8 & 127) >> 5;
+        d = h2f((u16)dm) * (float)(s & 0xF); m = h2f((u16)(dm >> 16)) * (float)(s >> 4);
+        lo = (int)((q0 >> (2 * j)) & 0x03030303u); hi = (int)((q1 >> (2 * j)) & 0x03030303u);
+    }
+};
+template <> struct QR<18> {  // IQ3_XXS: d, the block's aux word (block scale + signs), and the packed 3-bit pair
+    static constexpr bool SPLIT = true;
+    u32 d, a0, a1, qq;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        int ib = sub >> 2, l = sub & 3;
+        d = ld16(p);
+        a0 = ld16(p + 66 + 4 * ib); a1 = ld16(p + 68 + 4 * ib);
+        qq = ld16(p + 2 + 8 * ib + 2 * l);
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        int l = sub & 3;
+        u32 aux = a0 | (a1 << 16);
+        dd = h2f((u16)d) * (0.5f + (float)(aux >> 28)) * 0.5f;
+        u32 sg = s_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        lo = apply_signs(s_iq3xxs_grid[qq & 255], sg & 15); hi = apply_signs(s_iq3xxs_grid[qq >> 8], sg >> 4);
+    }
+};
+template <> struct QR<21> {  // IQ3_S: d with its 4-bit block scale, the high bits, the sign byte, the packed pair
+    static constexpr bool SPLIT = true;
+    u32 d, hb, sg, qq, sc;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        int ib = sub >> 2, l = sub & 3;
+        d = ld16(p);
+        hb = p[66 + ib]; sg = p[74 + 4 * ib + l];
+        qq = ld16(p + 2 + 8 * ib + 2 * l);
+        sc = p[106 + ib / 2];
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        int ib = sub >> 2, l = sub & 3;
+        dd = h2f((u16)d) * (float)(1 + 2 * ((sc >> (4 * (ib & 1))) & 0xF));
+        lo = apply_signs(s_iq3s_grid[(qq & 255) | ((hb << (8 - 2 * l)) & 256)], sg & 15);
+        hi = apply_signs(s_iq3s_grid[(qq >> 8) | ((hb << (7 - 2 * l)) & 256)], sg >> 4);
+    }
+};
+template <> struct QR<23> {  // IQ4_XS: the 8-byte header and the lane's 8 quant bytes as two vector loads
+    static constexpr bool SPLIT = true;
+    u32 hx, hy, wx, wy;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        int ib = sub >> 2, r = (sub & 3) * 8;
+        uint2 hd = *(const uint2*)p, w = *(const uint2*)(p + 8 + 16 * ib + (r & 15));
+        hx = hd.x; hy = hd.y; wx = w.x; wy = w.y;
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        int ib = sub >> 2, r = (sub & 3) * 8;
+        int ls = ((hy >> (4 * ib)) & 0xF) | (((hx >> (16 + 2 * ib)) & 3) << 4);
+        dd = h2f((u16)hx) * (float)(ls - 32);
+        int2 a = iq4nl_lut(wx), c = iq4nl_lut(wy);
+        lo = r < 16 ? a.x : a.y; hi = r < 16 ? c.x : c.y;
+    }
+};
 
 // gemv_row_q over NR rows of one warp at once (rows row, row + nw, ...; weights rowb bytes apart): every row's loads
 // of a super-block go out before any of them is used, so a warp keeps NR rows of reads in flight instead of one. A
