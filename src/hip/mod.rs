@@ -1122,7 +1122,14 @@ impl Backend for Gpu {
         let reg = Reg { m, h, hip: self.hip.clone() };
         let mut dev: *mut c_void = std::ptr::null_mut();
         self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, h as *mut c_void, 0) }, "hipHostGetDevicePointer")?;
-        anyhow::ensure!(dev as usize == h, "mapped host memory has a device address other than its host one");
+        if dev as usize != h {
+            // No UVA (HIP on Windows): the kernels take the mapping's device address, which the `Buf` below carries;
+            // HIP has no CPU attention (`attn_host` stays false), so nothing reads the address as a host pointer.
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::say!("host KV: mapped without UVA, the kernels read the mapping's device address over PCIe");
+            }
+        }
         Ok(Buf::new(dev as u64, bytes, reg))
     }
 
