@@ -3711,9 +3711,15 @@ impl<'a> GpuModel<'a> {
         }
         let swa_steps: Vec<i32> = (0..b_len).flat_map(|i| [(start + i) as i32, 0]).collect();
         let full_pos = (start + b_len - 1) as i32;
-        let full_steps: Vec<i32> = (0..b_len).flat_map(|_| [full_pos, 0]).collect();
+        // Full-attention layers read the block with real per-row positions (STRATA_DFLASH_FULLPOS): collapsing
+        // every row onto the block's last position breaks the causal mask at windows > 4 (accept 61% -> 21%).
+        let full_steps: Vec<i32> = if std::env::var_os("STRATA_DFLASH_FULLPOS").is_some() {
+            swa_steps.clone()
+        } else {
+            (0..b_len).flat_map(|_| [full_pos, 0]).collect()
+        };
         let gq_swa = gq_min(start, b_len);
-        let gq_full = gq_min(start + b_len - 1, 1);
+        let gq_full = if std::env::var_os("STRATA_DFLASH_FULLPOS").is_some() { gq_swa } else { gq_min(start + b_len - 1, 1) };
         let greedy = smp.temp <= 0.0;
         let use_short = greedy && self.tail().dflash.as_ref().is_some_and(|df| df.use_short.get() && df.short.is_some());
 
