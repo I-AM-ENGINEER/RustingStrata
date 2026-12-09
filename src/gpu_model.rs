@@ -1384,6 +1384,10 @@ impl<'a> GpuModel<'a> {
             4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
         } else { 0 };
         let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
+        // The deep-pass reserve is headroom, never allocated at load: the expert pool may borrow it when
+        // STRATA_ATT_RESERVE_CAP_MB caps it, if the deep prefill is proven to fit below the cap.
+        let att_reserve = std::env::var("STRATA_ATT_RESERVE_CAP_MB").ok().and_then(|v| v.parse::<usize>().ok())
+            .map_or(att_reserve, |mb| att_reserve.min(mb << 20));
         let pf_extras = prefill::Scratch::extra_bytes(m, auto_cap.min(ctx));
         let held = vram_margin.max(1536 << 20).max(att_reserve);
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
