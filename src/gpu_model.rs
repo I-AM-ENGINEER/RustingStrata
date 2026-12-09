@@ -1309,6 +1309,22 @@ impl<'a> GpuModel<'a> {
                 })
             }
         } else { None };
+        // The draft head's experts are too large for the arena's slots, so its CPU worker rereads them from the mapped
+        // head file every draft; pinned, those pages stay in RAM instead of faulting in from the SSD between drafts.
+        // A standalone head's file is not `aux_g` (its tensors are baked into `Weights` as borrowed slices), so the
+        // pin takes the expert tensors' own spans. `pin_host_rw`, not `pin_host`: HIP on Windows rejects the
+        // READ_ONLY registration, and plain PORTABLE locking is all the worker's reads need.
+        // `STRATA_MTP_PIN=0` opts out (the pin locks their bytes in RAM).
+        if mtp_head.is_some() && std::env::var_os("STRATA_MTP_PIN").is_none_or(|v| v != "0") {
+            for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                let Ok(t) = m.w.layer(c.n_layer, name) else { continue };
+                match gpu.pin_host_rw(t.data) {
+                    Ok(true) => crate::say!("mtp: pinned the draft head's {name} ({} MB) for the CPU worker", t.data.len() >> 20),
+                    Ok(false) => {}
+                    Err(e) => crate::say!("mtp: pinning the draft head's {name} failed ({e:#}); its experts may fault from the SSD"),
+                }
+            }
+        }
 
         let ke = c.n_expert_used.max(1);
         let df_ff = c.dflash.as_ref().map_or(0, |d| d.n_ff);
@@ -4303,17 +4319,23 @@ impl<'a> GpuModel<'a> {
         let short_on = head && allow_short && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
         let seq = match h.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 };
         let g = &self.gpu;
+        let prof = std::env::var_os("STRATA_VK_PROF").is_some();
+        let t0 = prof.then(std::time::Instant::now);
         let emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t)).collect();
         g.put(&emb, &h.emb, 0)?;
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(h.pos + t) as i32, seq as i32]).collect();
         g.put(&steps, &h.step_buf, 0)?;
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
+        let t1 = prof.then(std::time::Instant::now);
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
         if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        let t2 = prof.then(std::time::Instant::now);
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
+        let t3 = prof.then(std::time::Instant::now);
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
+        let t4 = prof.then(std::time::Instant::now);
         let h = self.mtp.as_mut().unwrap();
         h.pos += nt;
         if let Some(eg) = &h.eagle {
@@ -4334,6 +4356,13 @@ impl<'a> GpuModel<'a> {
             self.misses += misses;
             debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
             cache.record(c.n_layer, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+        }
+        if prof {
+            let (t0, t1, t2, t3, t4) = (t0.unwrap(), t1.unwrap(), t2.unwrap(), t3.unwrap(), t4.unwrap());
+            let t5 = std::time::Instant::now();
+            let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e6;
+            crate::say!("mtp_prof prep={:.1}us graph={:.1}us get={:.1}us fin={:.1}us route={:.1}us total={:.1}us",
+                        us(t0, t1), us(t1, t2), us(t2, t3), us(t3, t4), us(t4, t5), us(t0, t5));
         }
         Ok(d)
     }

@@ -294,6 +294,21 @@ impl<'a> Weights<'a> {
                 });
             }
         }
+        // A standalone MTP head (`--mtp-model`, an `is_mtp_head` aux): its expert tensors never fit the arena's slots,
+        // so their CPU worker rereads them every draft, and the pages of the read-only file section drift out of the
+        // page cache — HIP on Windows cannot lock a file section. `STRATA_MTP_PIN` (the default) moves them to a
+        // leaked anonymous copy, which `load_part` locks in RAM.
+        if aux_g.is_some_and(|ag| ag.is_mtp_head())
+            && std::env::var_os("STRATA_MTP_PIN").is_none_or(|v| v != "0") {
+            for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                let Ok(t) = w.layer(c.n_layer, name) else { continue };
+                let mut v = vec![0u8; t.data.len()];
+                v.copy_from_slice(t.data);
+                let data: &'a [u8] = Box::leak(v.into_boxed_slice());
+                w.built.insert(format!("blk.{}.{}", c.n_layer, name), Tensor { data, ..t });
+                crate::say!("mtp: copied the draft head's {name} ({} MB) out of the file mapping", t.data.len() >> 20);
+            }
+        }
         Ok(w)
     }
 
