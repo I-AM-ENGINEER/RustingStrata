@@ -339,6 +339,21 @@ impl ExpertCache {
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
+        // A model too large for RAM never preloads (weights.rs `fits_ram`), so the worker's first read of every
+        // expert the pools did not place faults from the drive mid-decode, a page a fault. Warm their pages into
+        // the OS cache in the background, in file order: `will_need` queues whole ranges, the drive streams them.
+        // Reads only: no weight and no compute path moves. `STRATA_WARM_EXPERTS=0` skips the thread.
+        if !mapped && std::env::var_os("STRATA_WARM_EXPERTS").is_none_or(|v| v != "0") && !crate::weights::fits_ram() {
+            let rs = cache.cpu_expert_spans(m);
+            let bytes: u64 = rs.iter().map(|&(_, n)| n as u64).sum();
+            if !rs.is_empty() {
+                crate::say!("expert pages: {} MB of unplaced experts warming into the page cache in the background (STRATA_WARM_EXPERTS)", bytes >> 20);
+                std::thread::Builder::new().name("strata-expert-warm".into()).spawn(move || {
+                    for (p, n) in rs { crate::weights::will_need(p, n); }
+                    crate::say!("expert pages: warmed the unplaced experts (STRATA_WARM_EXPERTS)");
+                })?;
+            }
+        }
         Ok(cache)
     }
 
@@ -387,6 +402,31 @@ impl ExpertCache {
         self.pools = alloc_pools(gpu, &self.specs, frac, 1)?;
         self.fill(m, gpu, false)?;
         Ok(true)
+    }
+
+    /// Address ranges of the experts the pools did not place, consecutive ones merged (`will_need` queues one read
+    /// per range): the worker then finds their pages in the cache instead of faulting each from the drive.
+    fn cpu_expert_spans(&self, m: &Model) -> Vec<(usize, usize)> {
+        let n = self.n_expert;
+        let mut rs = Vec::new();
+        for (il, l) in self.layers.iter().enumerate() {
+            let Some(l) = l else { continue };
+            for name in MATS {
+                let Ok(t) = m.w.layer(il, name) else { continue };
+                let (base, stride) = (t.data.as_ptr() as usize, t.data.len() / n.max(1));
+                let mut run: Option<(usize, usize)> = None;
+                for e in 0..n {
+                    if l.table[e] >= 0 {
+                        if let Some((f, k)) = run.take() { rs.push((base + f * stride, k * stride)); }
+                        continue;
+                    }
+                    match &mut run { Some((_, k)) => *k += 1, None => run = Some((e, 1)) }
+                }
+                if let Some((f, k)) = run { rs.push((base + f * stride, k * stride)); }
+            }
+        }
+        rs.sort_unstable();
+        rs
     }
 
     /// Slots in the pools now, and their bytes and slots at the load.
