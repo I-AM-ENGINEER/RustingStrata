@@ -124,8 +124,8 @@ enum Mixer {
         qkv: GpuTensor, gate: GpuTensor, beta: GpuTensor, alpha: GpuTensor, dt_bias: GpuTensor, a: GpuTensor,
         /// Conv and DeltaNet states per slot (`use_slot`).
         conv_w: GpuTensor, norm: GpuTensor, out: GpuTensor, conv: Vec<Buf>, s: Vec<Buf>,
-        /// Conv and DeltaNet checkpointed snapshots (`sc`, `ss`) + saved verify inputs (`y_s`, `b_s`, `g_s`) for strided rollback.
-        snap: Option<(Buf, Buf, Buf, Buf, Buf)>,
+        /// Saved verify inputs (`qkv_s`, `y_s`, `b_s`, `g_s`) for commit-replay rollback.
+        snap: Option<(Buf, Buf, Buf, Buf)>,
     },
     /// `kc`, `vc`: the KV cache per slot.
     Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: GpuTensor, kn: GpuTensor, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
@@ -1061,10 +1061,8 @@ impl<'a> GpuModel<'a> {
                     conv: (0..ns).map(|_| gpu.zeros::<f32>((c.ssm_conv - 1) * channels)).collect::<anyhow::Result<_>>()?,
                     s: (0..ns).map(|_| gpu.zeros::<f32>(nv * c.ssm_dv() * dk)).collect::<anyhow::Result<_>>()?,
                     snap: if nsnap > 0 {
-                        let stride = gpu.delta_snap_stride().max(1);
                         Some((
-                            gpu.zeros::<f32>(nsnap * (c.ssm_conv - 1) * channels)?,
-                            gpu.zeros::<f32>(nsnap.div_ceil(stride) * c.ssm_d_inner * dk)?,
+                            gpu.zeros::<f32>(TMAX * channels)?,
                             gpu.zeros::<f32>(TMAX * channels)?,
                             gpu.zeros::<f32>(TMAX * nv)?,
                             gpu.zeros::<f32>(TMAX * nv)?,
@@ -3167,46 +3165,37 @@ impl<'a> GpuModel<'a> {
             return Ok(());
         }
         let nsnap = self.nsnap;
-        if !(1..=nsnap).contains(&keep) || start + keep > self.pos { bail!("rollback: keep {keep} of verify at {start}"); }
+        if !(1..=self.tmax()).contains(&keep) || start + keep > self.pos { bail!("rollback: keep {keep} of verify at {start}"); }
         if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. })) {
+            anyhow::ensure!(nsnap > 0 && self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Delta { .. })).all(|l| matches!(l.mixer, Mixer::Delta { snap: Some(_), .. })), "rollback: Delta layers without saved verify inputs");
             let g = &self.gpu;
-            let stride = g.delta_snap_stride().max(1);
             let c = &self.m.cfg;
             let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
             let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
             let scale = 1.0 / (dk as f32).sqrt();
-            let cp_tok = ((keep - 1) / stride) * stride;
-            let cp_slot = cp_tok / stride;
-            let rem = (keep - 1) - cp_tok;
             let mut do_rollback = || -> anyhow::Result<()> {
                 g.batch(&mut || {
                     for l in &self.layers {
-                        if let Mixer::Delta { conv, s, snap: Some((sc, ss, ..)), .. } = &l.mixer {
-                            let (conv, s) = (&conv[self.cur], &s[self.cur]);
-                            // Conv snapshots are kept for every verify position; DeltaNet state snapshots are strided every `stride`.
-                            let (nc, ns) = (conv.len(), s.len());
-                            g.dtod(sc, (keep - 1) * nc, conv, 0, nc)?;
-                            g.dtod(ss, cp_slot * ns, s, 0, ns)?;
+                        if let Mixer::Delta { conv, s, snap: Some((qkv_s, ..)), .. } = &l.mixer {
+                            g.conv_commit(qkv_s.addr(), conv[self.cur].addr(), channels, c.ssm_conv, keep)?;
+                            let _ = s;
                         }
                     }
                     Ok(())
                 })?;
-                if rem > 0 {
-                    let t0 = cp_tok + 1;
-                    g.batch(&mut || {
-                        for l in &self.layers {
-                            if let Mixer::Delta { s, dt_bias, a, snap: Some((_, _, y_s, b_s, g_s)), .. } = &l.mixer {
-                                g.deltanet(
-                                    y_s.addr() + 4 * (t0 * channels) as u64, s[self.cur].addr(),
-                                    b_s.addr() + 4 * (t0 * nv) as u64, g_s.addr() + 4 * (t0 * nv) as u64,
-                                    dt_bias.ptr, a.ptr, 0,
-                                    nk, nv, c.k_interleave, dk, dv, scale, rem, channels, 0, 0,
-                                )?;
-                            }
+                g.batch(&mut || {
+                    for l in &self.layers {
+                        if let Mixer::Delta { s, dt_bias, a, snap: Some((_, y_s, b_s, g_s)), .. } = &l.mixer {
+                            g.deltanet(
+                                y_s.addr(), s[self.cur].addr(),
+                                b_s.addr(), g_s.addr(),
+                                dt_bias.ptr, a.ptr, 0,
+                                nk, nv, c.k_interleave, dk, dv, scale, keep, channels, 0, 0, true,
+                            )?;
                         }
-                        Ok(())
-                    })?;
-                }
+                    }
+                    Ok(())
+                })?;
                 Ok(())
             };
             if !self.lora_host {
@@ -3222,25 +3211,9 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Keep the first `keep` tokens (`1 <= keep < toks.len()`) of a `verify` that started at `start`.
-    /// Pure-attention models only rewind `pos`; DeltaNet models restore up to `SNAP_MAX` snapshots and replay any remainder.
-    pub fn rollback_tokens(&mut self, start: usize, keep: usize, toks: &[u32]) -> anyhow::Result<()> {
-        if let Some(df) = self.dflash.as_mut() {
-            df.pend_ctx = keep;
-        }
-        if !self.has_delta() {
-            return self.rollback(start, keep);
-        }
-        let nsnap = self.nsnap;
-        if keep <= nsnap {
-            return self.rollback(start, keep);
-        }
-        self.rollback(start, nsnap)?;
-        let rem = &toks[nsnap..keep];
-        self.verify_run(rem)?;
-        let t = self.tail();
-        let _ = t.finish(rem.len(), gq_min(self.pos, rem.len()), None)?;
-        t.gpu.sync()?;
-        self.after_forward(rem.len())
+    /// Verify leaves the recurrent state untouched; rollback commits the kept prefix by replay.
+    pub fn rollback_tokens(&mut self, start: usize, keep: usize, _toks: &[u32]) -> anyhow::Result<()> {
+        self.rollback(start, keep)
     }
 
     /// Return to the state of the last `save_state`.
@@ -3894,7 +3867,7 @@ impl<'a> GpuModel<'a> {
 
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
-        if n < k_eff { self.rollback(start, n + 1)?; }
+        self.rollback(start, n + 1)?;
         if ov.is_none()
             && let Some(df) = &self.tail().dflash
         {
@@ -4044,9 +4017,7 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
-        if n < k_eff {
-            self.rollback(start, n + 1)?;
-        }
+        self.rollback(start, n + 1)?;
         {
             let tail = self.tail_mut();
             let ed = tail.ext_draft.as_mut().unwrap();
@@ -4128,7 +4099,7 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
-        if n < k_eff { self.rollback(start, n + 1)?; }
+        self.rollback(start, n + 1)?;
         // Draft head entries past t were made from draft hidden states: the next call redoes them from main rows.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
@@ -4177,7 +4148,7 @@ impl<'a> GpuModel<'a> {
                 };
                 self.drafts.0 += m;
                 self.drafts.1 += n;
-                if n < m { self.rollback_tokens(start, n + 1, &toks)?; }
+                self.rollback_tokens(start, n + 1, &toks)?;
                 toks.truncate(n + 1);
                 if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
                 return Ok((toks, next, n));
@@ -4213,7 +4184,7 @@ impl<'a> GpuModel<'a> {
             };
             self.drafts.0 += m;
             self.drafts.1 += n;
-            if n < m { self.rollback_tokens(start, n + 1, &toks)?; }
+            self.rollback_tokens(start, n + 1, &toks)?;
             toks.truncate(n + 1);
             self.tail_mut().ext_draft_pend.extend_from_slice(&toks);
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
@@ -4247,7 +4218,7 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += m;
         self.drafts.1 += n;
-        if n < m { self.rollback(start, n + 1)?; }
+        self.rollback(start, n + 1)?;
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
@@ -4301,9 +4272,7 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += m;
         self.drafts.1 += n;
-        if n < m {
-            self.rollback_tokens(start, n + 1, &toks)?;
-        }
+        self.rollback_tokens(start, n + 1, &toks)?;
         toks.truncate(n + 1);
         if let Some(ng) = self.ngram.as_mut() {
             ng.accept(&toks);
@@ -4634,20 +4603,21 @@ impl<'a> GpuModel<'a> {
             match &l.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, snap } => {
                     // Every allocated snapshot, not `self.k` of them: the count is baked into the captured graph.
-                    let (sc, ss, ns, y_sv, b_sv, g_sv) = snap.as_ref().map_or((0, 0, 0, 0, 0, 0), |(c_b, s_b, y_b, b_b, g_b)| {
-                        (c_b.addr(), s_b.addr(), s_b.len() / s[self.cur].len(), y_b.addr(), b_b.addr(), g_b.addr())
+                    let (qv_sv, y_sv, b_sv, g_sv, ns) = snap.as_ref().map_or((0, 0, 0, 0, 0), |(q_b, y_b, b_b, g_b)| {
+                        (q_b.addr(), y_b.addr(), b_b.addr(), g_b.addr(), 1usize)
                     });
                     let rows = !self.rows.is_empty();
-                    let save_snap = nt > 1 && !rows && ns > 0;
-                    let (y_dst, b_dst, g_dst) = if save_snap { (y_sv, b_sv, g_sv) } else { (p("y"), p("beta"), p("g")) };
+                    let verify = nt > 1 && !rows && ns > 0;
+                    let (y_dst, b_dst, g_dst) = if verify { (y_sv, b_sv, g_sv) } else { (p("y"), p("beta"), p("g")) };
+                    let qkv_dst = if verify { qv_sv } else { p("qkv") };
                     let nn = if (nt == 1 || rows) && dk == 128 { 2 * nk } else { 0 };
                     let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
                     if mixer_gemm && !rows {
-                        g.gemm_dense(qkv, nt, p("h"), ne, p("qkv"), channels, 0)?;
+                        g.gemm_dense(qkv, nt, p("h"), ne, qkv_dst, channels, 0)?;
                         g.prequant_gemm_x(gate, nt, p("h"), ne)?;
                         // conv_seq is two dependent passes on Vulkan (the second overwrites the state the first reads), and
                         // a batch has no barrier between its dispatches: it runs before the batch, conv_silu inside it.
-                        if nt > 1 { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
+                        if nt > 1 { g.conv_seq(qkv_dst, conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, 0, 0, !verify)?; }
                         g.batch(&mut || {
                             if nt == 1 { g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?; }
                             g.gemm_dense(gate, nt, p("h"), ne, p("z"), c.ssm_d_inner, crate::backend::SAME_X)?;
@@ -4656,12 +4626,15 @@ impl<'a> GpuModel<'a> {
                         })?;
                     } else {
                         // A backend whose batch runs in order (HIP) reads gate in the qkv launch rather than beside conv_silu.
-                        let gate_paired = dense.is_none() && !g.batch_overlaps() && qkv.ty == gate.ty && qkv.cols == gate.cols;
-                        if gate_paired { mv2(qkv, gate, "qkv", "z")?; } else { mv(qkv, "h", ne, "qkv", channels)?; }
+                        let gate_paired = dense.is_none() && !g.batch_overlaps() && qkv.ty == gate.ty && qkv.cols == gate.cols && !verify;
+                        if gate_paired { mv2(qkv, gate, "qkv", "z")?; } else if verify {
+                            g.quant_xq(p("h"), ne, ne, nt, p("hq"))?;
+                            g.gemvq(qkv, p("h"), ne, p("hq"), qkv_dst, channels, nt)?;
+                        } else { mv(qkv, "h", ne, "qkv", channels)?; }
                         // One token with 128-wide heads: conv_silu also does the q and k l2 norms.
                         // Overlap conv_silu (reads "qkv", writes "y") with gate/beta/alpha GEMVs (read "hq", write "z"/"beta"/"g").
                         // conv_seq stays out of the batch (see above).
-                        if nt > 1 && !rows { g.conv_seq(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, sc, self.nsnap)?; }
+                        if nt > 1 && !rows { g.conv_seq(qkv_dst, conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nt, 0, 0, !verify)?; }
                         g.batch(&mut || {
                             if rows {
                                 for (r, &(sl, _)) in self.rows.iter().enumerate() {
@@ -4684,12 +4657,12 @@ impl<'a> GpuModel<'a> {
                         g.batch(&mut || {
                             for (r, &(sl, _)) in self.rows.iter().enumerate() {
                                 g.deltanet(at("y", r, channels), s[sl].addr(), at("beta", r, nv), at("g", r, nv), dt_bias.ptr, a.ptr, at("o", r, c.ssm_d_inner),
-                                           nk, nv, c.k_interleave, dk, dv, scale, 1, channels, 0, 0)?;
+                                           nk, nv, c.k_interleave, dk, dv, scale, 1, channels, 0, 0, true)?;
                             }
                             Ok(())
                         })?;
                     } else {
-                        g.deltanet_strided(y_dst, s[self.cur].addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"), nk, nv, c.k_interleave, dk, dv, scale, nt, channels, ss, ns, g.delta_snap_stride())?;
+                        g.deltanet_strided(y_dst, s[self.cur].addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"), nk, nv, c.k_interleave, dk, dv, scale, nt, channels, 0, 0, g.delta_snap_stride(), !verify)?;
                     }
                     if vg && c.ssm_d_inner % 64 == 0 {
                         g.norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, eps)?;

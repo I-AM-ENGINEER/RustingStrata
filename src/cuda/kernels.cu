@@ -4440,7 +4440,7 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 // ponytail: sequential scan (latency-bound per token); a chunked WY form would use tensor cores for long prompts.
 extern "C" __global__ void __launch_bounds__(256, 5) deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
                                         int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
-                                        const float* dtb, const float* ga, const u64* tab) {
+                                        const float* dtb, const float* ga, const u64* tab, int wb) {
     __shared__ __align__(16) float kq[4096];  // [C][k dk | q dk]
     __shared__ float vs[512];                 // [C][rows of the block]
     __shared__ float gb[64];                  // [C] raw g, then [C] raw beta
@@ -4518,7 +4518,7 @@ extern "C" __global__ void __launch_bounds__(256, 5) deltanet_seq(const float* y
             }
         }
     }
-    if (!act) return;
+    if (!act || !wb) return;
 #pragma unroll
     for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
 }

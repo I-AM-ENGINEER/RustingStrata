@@ -10,7 +10,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64
 // tab[2z + 1] (step_batch).
 // With dtb set, beta and g are raw and get ssm_gates' gates here (dtb, ga as its dt_bias, a).
 layout(push_constant) uniform P { F32 y; F32 S; F32 beta; F32 g; F32 o; F32 snap; F32 dtb; F32 ga; U64 tab; uint nk; uint nv; uint ilv; uint dk;
-                                  uint dv; float scale; uint T; uint ych; uint nsnap; } p;
+                                  uint dv; float scale; uint T; uint ych; uint nsnap; uint wb; } p;
 layout(constant_id = 1) const uint SNAP_STRIDE = 1;
 F32 Y, SS, BT, GG, OO;
 // Token tok's k and q (this lane's 4-float chunks), g, beta and v.
@@ -60,5 +60,6 @@ void main() {
         if ((tok % SNAP_STRIDE) == 0u && tok + 1 < p.T && (tok / SNAP_STRIDE) < p.nsnap)
             [[unroll]] for (uint i = 0; i < 4; i++) FV4(uint64_t(p.snap)).v[((tok / SNAP_STRIDE) * p.nv * p.dv * dk + row) / 4 + s + L * i] = vec4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
     }
+    if (p.wb == 0) return;
     [[unroll]] for (uint i = 0; i < 4; i++) FV4(uint64_t(SS)).v[row / 4 + s + L * i] = vec4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
 }

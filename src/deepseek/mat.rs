@@ -1161,9 +1161,9 @@ pub(crate) mod dev {
                 if !v.is_empty() { be.put(v, &b, o[i] / 4).ok()?; }
             }
             let at = |i: usize| b.addr() + o[i] as u64;
-            be.conv_seq(at(1), at(5), at(6), at(2), ch, kw, nt, 0, 0).ok()?;
+            be.conv_seq(at(1), at(5), at(6), at(2), ch, kw, nt, 0, 0, true).ok()?;
             be.l2_norm(at(2), dk, 2 * nk, ch, nt * 2 * nk, eps).ok()?;
-            be.deltanet(at(2), at(0), at(3), at(4), at(7), at(8), at(9), nk, nv, true, dk, dv, 1.0 / (dk as f32).sqrt(), nt, ch, 0, 0).ok()?;
+            be.deltanet(at(2), at(0), at(3), at(4), at(7), at(8), at(9), nk, nv, true, dk, dv, 1.0 / (dk as f32).sqrt(), nt, ch, 0, 0, true).ok()?;
             trip();
             s.copy_from_slice(&be.get::<f32>(&b, o[0] / 4, s.len()).ok()?);
             trip();
@@ -1220,9 +1220,9 @@ pub(crate) mod dev {
             };
             // 7 qkv, 8 conv out, 9 z, 10 beta, 11 alpha, 12 o, 13 out
             for (i, y) in [(0, 7), (1, 9), (2, 10), (3, 11)] { mm(i, at(0), at(y))?; }
-            be.conv_seq(at(7), at(2), at(3), at(8), ch, w.len() / ch, nt, snap + 4 * s.len() as u64, nsnap).ok()?;
+            be.conv_seq(at(7), at(2), at(3), at(8), ch, w.len() / ch, nt, snap + 4 * s.len() as u64, nsnap, true).ok()?;
             be.l2_norm(at(8), dk, 2 * nk, ch, nt * 2 * nk, eps).ok()?;
-            be.deltanet(at(8), at(1), at(10), at(11), at(4), at(5), at(12), nk, nv, true, dk, dv, 1.0 / (dk as f32).sqrt(), nt, ch, snap, nsnap).ok()?;
+            be.deltanet(at(8), at(1), at(10), at(11), at(4), at(5), at(12), nk, nv, true, dk, dv, 1.0 / (dk as f32).sqrt(), nt, ch, snap, nsnap, true).ok()?;
             be.norm_gate_sig(at(12), at(6), at(9), dv, nt * nv, eps, 0).ok()?;
             mm(4, at(12), at(13))?;
             if back {
