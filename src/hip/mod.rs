@@ -1928,6 +1928,7 @@ impl Backend for Gpu {
 
     fn moe_mailbox_optional(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { false }
+    fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
 
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
         let mut c = Self::grid(n);
