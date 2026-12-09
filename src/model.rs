@@ -472,8 +472,16 @@ impl<'a> Model<'a> {
                     .filter(|a| a.len() >= n_layer)
                     .map(|a| a[..n_layer].iter().map(|v| v.as_u64().unwrap_or(0) != 0).collect())
                     .unwrap_or_else(|| vec![false; n_layer]);
+                let hc_mixed = if std::env::var_os("STRATA_DFLASH_OUTPUT_TAP").is_some() {
+                    false
+                } else {
+                    ag.meta.get("dflash.target_feature").and_then(|v| v.as_str()) == Some("hc_mixed")
+                        || (is_llamacpp_dflash && cfg.hc_n > 0)
+                        || std::env::var_os("STRATA_DFLASH_HC_MIXED").is_some()
+                };
                 cfg.dflash = Some(DFlashConfig {
                     target_layer_ids: target_layer_ids.clone(),
+                    hc_mixed,
                     block_size,
                     mask_token_id,
                     n_layer,

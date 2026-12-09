@@ -944,6 +944,17 @@ impl GpuModel<'_> {
                     _ => unreachable!(),
                 }
             }
+            if il < c.n_layer && ly.hc.is_some() && ly.mhc.is_none() {
+                if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref())
+                    && df.cfg.hc_mixed
+                    && let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl + 1 == il)
+                {
+                    let n_ids = df.cfg.target_layer_ids.len();
+                    for r in 0..t {
+                        g.dtod(&pf.slab, 4 * (l.h + r * ne), dff, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
+                    }
+                }
+            }
             if dense.is_some() { rot(h, ne, 0, t)?; }
             pp.mark(&**g, pf_prof::PRE)?;
             match &ly.mixer {
@@ -1462,7 +1473,7 @@ impl GpuModel<'_> {
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
             if il < c.n_layer {
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
-                    if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
+                    if !df.cfg.hc_mixed && let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                         let n_ids = df.cfg.target_layer_ids.len();
                         // hc targets (qwen4exp): collapse the hc streams to their plain mean first
                         // (mirrors llama.cpp's hc_stream_mean); see the step-side note. hc_mix's gate

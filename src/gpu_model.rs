@@ -268,11 +268,12 @@ impl DFlash2Selector {
         h_proj: &[f32],
         out_mult: f32,
         smp: &mut Sampler,
-    ) -> anyhow::Result<(Vec<u32>, Vec<Vec<(usize, f32)>>)> {
+    ) -> anyhow::Result<(Vec<u32>, Vec<Vec<(usize, f32)>>, Vec<f32>)> {
         let rank = self.rank;
         let mut pred = anchor_tok;
         let mut toks = Vec::with_capacity(k_eff);
         let mut q_dists = Vec::new();
+        let mut probs: Vec<f32> = Vec::with_capacity(k_eff);
         let mut pred_buf = [0f32; 256];
         let mut succ_buf = [0f32; 256];
         let mut q_buf = [0f32; 256];
@@ -308,6 +309,9 @@ impl DFlash2Selector {
                 }
             }
             if smp.temp <= 0.0 {
+                let bv = scores[best_i];
+                let z: f32 = scores[..row_cands.len()].iter().map(|&x| (x - bv).exp()).sum();
+                probs.push(if z > 0.0 { 1.0 / z } else { 0.0 });
                 let chosen_idx = row_cands[best_i].0 as usize;
                 pred = short_ids.map_or(chosen_idx as u32, |ids| ids[chosen_idx]);
                 toks.push(pred);
@@ -316,17 +320,18 @@ impl DFlash2Selector {
                 let chosen_idx = row_cands[loc_i as usize].0 as usize;
                 pred = short_ids.map_or(chosen_idx as u32, |ids| ids[chosen_idx]);
                 toks.push(pred);
-                let q_mapped = q_local
+                let q_mapped: Vec<(usize, f32)> = q_local
                     .into_iter()
                     .map(|(j, p)| {
                         let idx = row_cands[j].0 as usize;
                         (short_ids.map_or(idx, |ids| ids[idx] as usize), p)
                     })
                     .collect();
+                probs.push(q_mapped.iter().find(|&&(idx, _)| idx == pred as usize).map_or(0.0f32, |&(_, pr)| pr));
                 q_dists.push(q_mapped);
             }
         }
-        Ok((toks, q_dists))
+        Ok((toks, q_dists, probs))
     }
 
     fn select_path(
@@ -339,12 +344,13 @@ impl DFlash2Selector {
         h_proj: &[f32],
         out_mult: f32,
         smp: &mut Sampler,
-    ) -> anyhow::Result<(Vec<u32>, Vec<Vec<(usize, f32)>>)> {
+    ) -> anyhow::Result<(Vec<u32>, Vec<Vec<(usize, f32)>>, Vec<f32>)> {
         let k_top = self.top_k.min(row_len).max(1);
         let rank = self.rank;
         let mut pred = anchor_tok;
         let mut toks = Vec::with_capacity(k_eff);
         let mut q_dists = Vec::new();
+        let mut probs: Vec<f32> = Vec::with_capacity(k_eff);
         let mut pred_vec = vec![0f32; rank];
         let mut succ_vec = vec![0f32; rank];
         let mut q_vec = vec![0f32; rank];
@@ -380,6 +386,9 @@ impl DFlash2Selector {
                 }
             }
             if smp.temp <= 0.0 {
+                let bv = scores[best_i];
+                let z: f32 = scores[..row_cands.len()].iter().map(|&x| (x - bv).exp()).sum();
+                probs.push(if z > 0.0 { 1.0 / z } else { 0.0 });
                 let chosen_idx = row_cands[best_i].0;
                 pred = short_ids.map_or(chosen_idx as u32, |ids| ids[chosen_idx]);
                 toks.push(pred);
@@ -388,17 +397,18 @@ impl DFlash2Selector {
                 let chosen_idx = row_cands[loc_i as usize].0;
                 pred = short_ids.map_or(chosen_idx as u32, |ids| ids[chosen_idx]);
                 toks.push(pred);
-                let q_mapped = q_local
+                let q_mapped: Vec<(usize, f32)> = q_local
                     .into_iter()
                     .map(|(j, p)| {
                         let idx = row_cands[j].0;
                         (short_ids.map_or(idx, |ids| ids[idx] as usize), p)
                     })
                     .collect();
+                probs.push(q_mapped.iter().find(|&&(idx, _)| idx == pred as usize).map_or(0.0f32, |&(_, pr)| pr));
                 q_dists.push(q_mapped);
             }
         }
-        Ok((toks, q_dists))
+        Ok((toks, q_dists, probs))
     }
 }
 
@@ -691,6 +701,7 @@ pub struct GpuModel<'a> {
     /// hc_read, which runs it fused with its norm (`hc_write_norm`): `hc_pend` holds that buffer's address, 0 none.
     hc_defer: std::cell::Cell<bool>,
     hc_pend: std::cell::Cell<u64>,
+    df_tap_pend: std::cell::Cell<Option<usize>>,
     /// `hc_write_norm`'s per-token tickets (HC_CNT zeroed u32).
     hc_cnt: Option<Buf>,
     /// Time the CPU worker spent computing missed experts (overlaps GPU work).
@@ -1152,7 +1163,7 @@ impl<'a> GpuModel<'a> {
                 let swa_cnt = dl_layers.iter().filter(|l| l.is_swa).count();
                 let short = build_shortlist(m, &*gpu, output.as_ref())?;
                 let has_short = short.is_some();
-                let selector = if dc.selector_rank > 0 {
+                let selector = if dc.selector_rank > 0 && std::env::var_os("STRATA_DFLASH_SELECTOR_OFF").is_none() {
                     let pt = m.w.get("dflash.selector.pred_codebook.weight")?;
                     let st = m.w.get("dflash.selector.succ_codebook.weight")?;
                     Some(DFlash2Selector {
@@ -1670,7 +1681,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), df_tap_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -3315,7 +3326,8 @@ impl<'a> GpuModel<'a> {
             }
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
             if let Some(df) = &self.dflash {
-                if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
+                if !df.cfg.hc_mixed {
+                    if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
                     let n_ids = df.cfg.target_layer_ids.len();
                     // hc targets (qwen4exp): the drafter reads the plain mean of the hc streams
@@ -3333,6 +3345,7 @@ impl<'a> GpuModel<'a> {
                         }
                         Ok(())
                     })?;
+                    }
                 }
             }
         }
@@ -3580,7 +3593,9 @@ impl<'a> GpuModel<'a> {
                 df.v_ctx.addr(), dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
             )?;
 
-            let (attn_step, attn_gq, win) = if dl.is_swa && dc.conv_kernel_size == 0 {
+            let (attn_step, attn_gq, win) = if std::env::var_os("STRATA_DFLASH_NONCAUSAL").is_some() || dc.hc_mixed {
+                (full_step, gq_full, if dl.is_swa { dc.sliding_window } else { 0 })
+            } else if dl.is_swa && dc.conv_kernel_size == 0 {
                 (swa_step, gq_swa, dc.sliding_window)
             } else if dl.is_swa {
                 (full_step, gq_full, dc.sliding_window)
@@ -3713,13 +3728,17 @@ impl<'a> GpuModel<'a> {
         let full_pos = (start + b_len - 1) as i32;
         // Full-attention layers read the block with real per-row positions (STRATA_DFLASH_FULLPOS): collapsing
         // every row onto the block's last position breaks the causal mask at windows > 4 (accept 61% -> 21%).
-        let full_steps: Vec<i32> = if std::env::var_os("STRATA_DFLASH_FULLPOS").is_some() {
+        let full_steps: Vec<i32> = if std::env::var_os("STRATA_DFLASH_FULLPOS").is_some()
+            && std::env::var_os("STRATA_DFLASH_NONCAUSAL").is_none()
+            && !self.tail().dflash.as_ref().is_some_and(|df| df.cfg.hc_mixed) {
             swa_steps.clone()
         } else {
             (0..b_len).flat_map(|_| [full_pos, 0]).collect()
         };
         let gq_swa = gq_min(start, b_len);
-        let gq_full = if std::env::var_os("STRATA_DFLASH_FULLPOS").is_some() { gq_swa } else { gq_min(start + b_len - 1, 1) };
+        let gq_full = if std::env::var_os("STRATA_DFLASH_FULLPOS").is_some()
+            && std::env::var_os("STRATA_DFLASH_NONCAUSAL").is_none()
+            && !self.tail().dflash.as_ref().is_some_and(|df| df.cfg.hc_mixed) { gq_swa } else { gq_min(start + b_len - 1, 1) };
         let greedy = smp.temp <= 0.0;
         let use_short = greedy && self.tail().dflash.as_ref().is_some_and(|df| df.use_short.get() && df.short.is_some());
 
@@ -3780,6 +3799,7 @@ impl<'a> GpuModel<'a> {
         let mut toks = Vec::with_capacity(b_len);
         toks.push(t);
         let mut q_dists = Vec::new();
+        let mut draft_probs: Vec<f32> = Vec::new();
         if let Some(sel) = &self.tail().dflash.as_ref().unwrap().selector {
             let tail = self.tail();
             let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
@@ -3799,7 +3819,7 @@ impl<'a> GpuModel<'a> {
                 None
             };
             let h_proj = tail.gpu.get::<f32>(&sel.h_proj, 0, k_eff * sel.rank)?;
-            let (sel_toks, sel_qdists) = if let Some(topk) = gpu_topk
+            let (sel_toks, sel_qdists, sel_probs) = if let Some(topk) = gpu_topk
                 .filter(|t| t.len() == k_eff * k_top && t.iter().all(|&(idx, _)| (idx as usize) < row_len))
             {
                 let res = sel.select_path_topk(t, k_eff, &topk, k_top, short_ids, &h_proj, out_mult, smp)?;
@@ -3817,6 +3837,7 @@ impl<'a> GpuModel<'a> {
             };
             toks.extend_from_slice(&sel_toks);
             q_dists = sel_qdists;
+            draft_probs = sel_probs;
         } else if greedy {
             let tail = self.tail();
             let am = tail.gpu.get::<i32>(&tail.amax, 0, k_eff)?;
@@ -3838,6 +3859,25 @@ impl<'a> GpuModel<'a> {
             }
         }
 
+        static DRAFT_CONF: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let draft_conf = *DRAFT_CONF.get_or_init(|| {
+            match std::env::var("STRATA_DRAFT_CONF").ok().and_then(|v| v.parse().ok()) {
+                Some(v) => v,
+                None => 0.30,
+            }
+        });
+        let mut k_eff = k_eff;
+        if draft_conf > 0.0 && draft_probs.len() == k_eff {
+            let mut chain = 1.0f64;
+            let mut keep = 0usize;
+            while keep < k_eff {
+                chain *= draft_probs[keep] as f64;
+                if chain < draft_conf as f64 { break; }
+                keep += 1;
+            }
+            toks.truncate(keep + 1);
+            k_eff = keep;
+        }
         let (n, next) = if greedy {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -4573,6 +4613,22 @@ impl<'a> GpuModel<'a> {
                     (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &ha, pre)?,
                     _ => unreachable!(),
                 }
+            }
+            if il < c.n_layer && l.hc.is_some() && l.mhc.is_none()
+                && self.dflash.as_ref().is_some_and(|df| df.cfg.hc_mixed
+                    && df.cfg.target_layer_ids.iter().any(|&tl| tl + 1 == il))
+            {
+                let df = self.dflash.as_ref().unwrap();
+                let idx = df.cfg.target_layer_ids.iter().position(|&tl| tl + 1 == il).unwrap();
+                let n_ids = df.cfg.target_layer_ids.len();
+                let hb = &self.bufs["h"];
+                g.batch(&mut || {
+                    for r in 0..nt {
+                        g.dtod(hb, 4 * r * ne, &df.feat, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
+                    }
+                    Ok(())
+                })?;
+                self.df_tap_pend.set(None);
             }
             rot_h()?;
             match &l.mixer {

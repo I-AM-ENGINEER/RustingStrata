@@ -1922,9 +1922,12 @@ enum Cmd {
     Generate {
         #[arg(long)]
         model: PathBuf,
-        /// Prompt text ("-" reads stdin; long prompts exceed the 128 KiB argument limit).
-        #[arg(long)]
+        /// Prompt text ("-" reads stdin; long prompts exceed the 128 KiB argument limit). Ignored with --prompt-ids-file.
+        #[arg(long, default_value = "")]
         prompt: String,
+        /// Token prompt file (comma/space-separated ids, e.g. a benchmark prompt): prefills exactly those ids.
+        #[arg(long)]
+        prompt_ids_file: Option<PathBuf>,
         #[arg(short, default_value_t = 32)]
         n: usize,
         /// Image path, data URL or http(s) URL (repeatable). Each is inserted where the prompt has `<image>`;
@@ -2247,7 +2250,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
-        Cmd::Generate { model, prompt, n, image, video, mut engine } => {
+        Cmd::Generate { model, prompt, prompt_ids_file, n, image, video, mut engine } => {
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
@@ -2353,7 +2356,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some((build_image_prompt(&tok, &input, &image, &prompt)?, input))
                 }
             };
-            let ids = tok.encode(&prompt)?;
+            let ids = match &prompt_ids_file {
+                Some(f) => {
+                    let raw = std::fs::read_to_string(f).with_context(|| format!("--prompt-ids-file {}", f.display()))?;
+                    raw.split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse::<u32>().with_context(|| format!("--prompt-ids-file: {s} is not a token id")))
+                        .collect::<anyhow::Result<Vec<u32>>>()?
+                }
+                None => tok.encode(&prompt)?,
+            };
             anyhow::ensure!(!ids.is_empty() || vision_prompt.is_some(), "empty prompt");
             // The CPU state grows past --ctx; refuse the prompt the same way the GPU does.
             let n_in = vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len());

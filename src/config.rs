@@ -27,6 +27,7 @@ pub struct Eagle3Config {
 #[derive(Clone, Debug)]
 pub struct DFlashConfig {
     pub target_layer_ids: Vec<usize>,
+    pub hc_mixed: bool,
     pub block_size: usize,
     pub mask_token_id: u32,
     pub n_layer: usize,

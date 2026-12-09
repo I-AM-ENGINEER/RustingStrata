@@ -917,7 +917,7 @@ impl Drop for Event {
 }
 
 /// Recorded graphs kept before a forward runs uncaptured (CUDA's cap, same reason).
-const GRAPHS_MAX: usize = 32;
+const GRAPHS_MAX: usize = 256;
 
 const RING: usize = 64 << 20;
 /// Mark events of the copy queue (`Gpu::mark`).
