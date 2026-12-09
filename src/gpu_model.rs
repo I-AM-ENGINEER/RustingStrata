@@ -4535,7 +4535,8 @@ impl<'a> GpuModel<'a> {
         let win = win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let vg = self.verify_gemm(nt) && l.hc.is_none() && l.mhc.is_none() && dense.is_none();
-        let mixer_gemm = vg && ne % 64 == 0 && !matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. });
+        let mixer_gemm = vg && ne % 64 == 0 && (!matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. })
+            || std::env::var_os("STRATA_VERIFY_GEMM_QSA").is_some());
         if !resume {
             let ha = self.hc_at();
             // The previous layer's deferred stream write: fused into this layer's first hc_read, or run here when
