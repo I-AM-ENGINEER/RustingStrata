@@ -1854,7 +1854,7 @@ impl Backend for Gpu {
     }
 
     fn moe_gemv_g(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
-        if std::env::var_os("STRATA_MOE_GROUP").is_some_and(|v| v == "0") || Self::float_ty(ty) || xq == 0 || k <= xg || k % xg != 0 || k > 256 {
+        if std::env::var("STRATA_MOE_GROUP").map(|v| v != "1").unwrap_or(true) || Self::float_ty(ty) || xq == 0 || k <= xg || k % xg != 0 || k > 256 {
             return self.moe_gemv(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq);
         }
         let (ncols, kn) = Self::gemv_cols("moe_gemv_g", ty, cols)?;
