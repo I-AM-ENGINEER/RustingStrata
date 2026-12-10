@@ -1613,6 +1613,7 @@ impl Backend for Gpu {
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool,
                 dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, wb: bool) -> anyhow::Result<()> {
         let rows = 512 / dk.max(1);
+        if std::env::var_os("STRATA_DN_PROF").is_some() { crate::say!("dn_prof nv={nv} nk={nk} dk={dk} dv={dv} t={t} grid=({nv},{})", dv.div_ceil(8 * rows)); }
         anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
         launch!(self, "deltanet_seq", cfg((nv as u32, dv.div_ceil(8 * rows) as u32), 256, 0),
                 y, s, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, t as i32, ych as i32,
