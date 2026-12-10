@@ -1443,6 +1443,19 @@ impl Backend for Gpu {
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
         if xq != 0 { c.shared_mem_bytes = 0; }
+        // STRATA_MOE_SK (opt-in): the down shapes (cols <= 512) run split-K - rpw warps share a row, the
+        // partials fold through shared. NOT bit-identical to the one-warp row (the span sums fold), so the
+        // gate stays off the quality path by default. The launcher grid covers rows * S / warps.
+        let sk = (pair.is_none() && xq != 0 && cols <= 512)
+            .then(|| std::env::var("STRATA_MOE_SK").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&s| (2..=8).contains(&s)))
+            .flatten();
+        if let Some(s) = sk {
+            let (ncols, ksk) = Self::gemv_cols("moe_gemv_sk", ty, cols)?;
+            let mut c = cfg(((rows * s as usize).div_ceil(8) as u32, k as u32), 256, 0);
+            c.grid_dim.2 = 1;
+            launch!(self, &ksk, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, s as i32, 0, 0, xq);
+            return Ok(());
+        }
         // STRATA_MOE_GU (opt-in): the pair (gate/up) runs one block a (hit, row) that computes BOTH matrices
         // from a single activation read - half the blocks of the z = 2 pair, the pair's bits unchanged.
         if pair.is_some() && xq != 0 && !Self::float_ty(ty)
