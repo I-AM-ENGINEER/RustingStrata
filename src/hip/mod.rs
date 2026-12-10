@@ -733,9 +733,8 @@ impl Gpu {
         // weights read once, not once per 4-row part (each row still sums in its own order, bit for bit).
         // Quantized types only: gemvn_f32 dispatches 1..4 tokens only, so a float pair routed through here would
         // write just ONE token of its window (the router of the Qwen4 MoE is F32 - the trace caught it).
-        // Pairs (z = 2) stay chunked unless STRATA_GEMVQ_WIDE_PAIR names them: the wide pair diverged on the
-        // engine while every isolated stand went clean.
-        if nt > 4 && nt <= 16 && xq != 0 && !Self::float_ty(w.ty) && (z == 1 || std::env::var_os("STRATA_GEMVQ_WIDE_PAIR").is_some())
+        // Pairs (z = 2) ride wide too (bit-clean after the float fix); STRATA_GEMVQ_WIDE_PAIR=0 opts them out.
+        if nt > 4 && nt <= 16 && xq != 0 && !Self::float_ty(w.ty) && (z == 1 || std::env::var("STRATA_GEMVQ_WIDE_PAIR").map(|v| v != "0").unwrap_or(true))
             && std::env::var("STRATA_GEMVQ_WIDE").map(|v| v != "0").unwrap_or(true) {
             if std::env::var_os("STRATA_GEMVQ_WIDE_DEBUG").is_some() {
                 crate::say!("wide_debug rows={} cols={} nt={} ys={} z={} pair=({},{},{},{}) xs={}",
