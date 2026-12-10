@@ -1443,6 +1443,15 @@ impl Backend for Gpu {
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
         if xq != 0 { c.shared_mem_bytes = 0; }
+        // STRATA_MOE_GU (opt-in): the pair (gate/up) runs one block a (hit, row) that computes BOTH matrices
+        // from a single activation read - half the blocks of the z = 2 pair, the pair's bits unchanged.
+        if pair.is_some() && xq != 0 && !Self::float_ty(ty)
+            && std::env::var("STRATA_MOE_GU").map(|v| v != "0").unwrap_or(false) {
+            let (_, kgu) = Self::gemv_cols("moe_gu", ty, cols)?;
+            c.grid_dim.2 = 1;
+            launch!(self, &kgu, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
+            return Ok(());
+        }
         launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
         Ok(())
     }

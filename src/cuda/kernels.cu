@@ -1421,6 +1421,41 @@ FTYPES(DEF_FGEMV)
     }
 ITYPES(DEF_IGEMV)
 
+// moe_gu (STRATA_MOE_GU): the pair (z = 2) launch runs the two matrices as separate blocks that each read the
+// hit's activation row again. Here one warp computes row r of BOTH matrices from a single activation decode:
+// the x row and its scales load once per super-block, both weight rows decode beside it, and the launch covers
+// the pair with half the blocks (grid.z = 1). Each output sums per super-block in gemv_row_q's order, so the
+// pair launch's bits are unchanged - the gate and the up of a verify round read the same xq batch.
+template <int T, int SBB, bool P, class Q>
+__device__ __forceinline__ void moe_gu_row_q(const u8* __restrict__ wg, const u8* __restrict__ wu,
+                                             const signed char* qs, const float* xd, float* yg, float* yu,
+                                             int row, int cols) {
+    int lane = threadIdx.x & 31;
+    float acg = 0.0f, acu = 0.0f;
+    auto sb = [&](int s) {
+        int2 xv = *(const int2*)(qs + s * 256 + lane * 8);
+        float dx = xd[s * 8 + (lane >> 2)];
+        int lo, hi; float d, m;
+        Q::get(wg + (size_t)s * SBB, lane, lo, hi, d, m);
+        acg += d * dx * (float)__dp4a(lo, xv.x, __dp4a(hi, xv.y, 0));
+        if (QI<T>::MIN) acg -= m * dx * (float)__dp4a(0x01010101, xv.x, __dp4a(0x01010101, xv.y, 0));
+        m = 0.0f;
+        Q::get(wu + (size_t)s * SBB, lane, lo, hi, d, m);
+        acu += d * dx * (float)__dp4a(lo, xv.x, __dp4a(hi, xv.y, 0));
+        if (QI<T>::MIN) acu -= m * dx * (float)__dp4a(0x01010101, xv.x, __dp4a(0x01010101, xv.y, 0));
+    };
+#pragma unroll 4
+    for (int s = 0; s < cols >> 8; s++) sb(s);
+    if (P && (cols & 255) > lane * 8) sb(cols >> 8);
+    acg = warp_sum(acg); acu = warp_sum(acu);
+    if (lane == 0) { yg[row] = acg; yu[row] = acu; }
+}
+
+// A pre-quantized x only (the pair's own gate; xq == 0 stays on the z = 2 pair, which quantizes into shared).
+#define DEF_IGEMVGU(T, NAME, SBB) DEF_IGEMVGU_(T, NAME, SBB, false) DEF_IGEMVGU_(T, NAME##_p, SBB, true)
+#define DEF_IGEMVGU_(T, NAME, SBB, P)                                                                                      extern "C" __global__ void moe_gu_##NAME(const u8* w, const int* ids, long long stride, const float* x,                                                        int x_stride, int xg, float* y, int rows, int cols, int rpw,                                                          long long w2, long long y2, const signed char* xq) {                              (void)x; (void)x_stride;                                                                                               int k = blockIdx.y, e = ids[k];                                                                                        if (e < 0) return;                                                                                                     QS<T>::load();                                                                                                         int t = k / xg;                                                                                                        const signed char* xs = xq + (size_t)t * cols;                                                                         const float* xd = (const float*)(xq + (size_t)gridDim.y / xg * cols) + t * (cols >> 5);                                if (QS<T>::SH) __syncthreads();                                                                                       const u8* weg = w + e * stride;                                                                                        const u8* weu = w + w2 + e * stride;                                                                                   float* yg = y + (size_t)k * rows;                                                                                      float* yu = (float*)((char*)y + y2) + (size_t)k * rows;                                                                  int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                                     int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                                 size_t rb = ROWB(cols, SBB);                                                                                            for (; row < r1; row += nw) moe_gu_row_q<T, SBB, P, QS<T>>(weg + row * rb, weu + row * rb, xs, xd, yg, yu, row, cols);     }
+ITYPES(DEF_IGEMVGU)
+
 // gemvnR (STRATA_GEMV8): the drafter's decode GEMM in the fork's gemm4_kernel shape — R output rows a warp
 // and all NT (= 8 here) tokens' columns a pass — so one weight-block decode feeds R * NT outputs and the
 // weights' bytes per output fall R-fold (the fork's reading: 432 GB/s against our 274). x comes from the
