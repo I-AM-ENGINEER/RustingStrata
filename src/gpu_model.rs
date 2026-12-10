@@ -3677,7 +3677,12 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
 
+        // STRATA_SPEC_PROF: phase timings per spec round (ctx, host prep, draft, select, prune, verify, commit).
+        let spec_prof = std::env::var_os("STRATA_SPEC_PROF").is_some();
+        let mut ph: Vec<(&'static str, std::time::Instant)> = Vec::new();
+        if spec_prof { ph.push(("start", std::time::Instant::now())); }
         self.dflash_commit_ctx()?;
+        if spec_prof { ph.push(("ctx", std::time::Instant::now())); }
         let start = self.pos;
         let b_len = k_eff + 1;
 
@@ -3715,12 +3720,14 @@ impl<'a> GpuModel<'a> {
         let greedy = smp.temp <= 0.0;
         let use_short = greedy && self.tail().dflash.as_ref().is_some_and(|df| df.use_short.get() && df.short.is_some());
 
+        if spec_prof { ph.push(("host", std::time::Instant::now())); }
         {
             let tail = self.tail();
             let df = tail.dflash.as_ref().unwrap();
             tail.gpu.put(&x_host, &df.x, 0)?;
             tail.gpu.put(&swa_steps, &df.step_swa, 0)?;
             tail.gpu.put(&full_steps, &df.step_full, 0)?;
+            if spec_prof { ph.push(("puts", std::time::Instant::now())); }
             let key = 0xDFB0_0000_0000_0000u64
                 | (b_len as u64)
                 | ((gq_swa == 0) as u64) << 8
@@ -3767,6 +3774,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
         }
+        if spec_prof { ph.push(("draft", std::time::Instant::now())); }
 
         let n_voc = self.m.cfg.n_vocab;
         let mut toks = Vec::with_capacity(b_len);
@@ -3812,6 +3820,7 @@ impl<'a> GpuModel<'a> {
             q_dists = sel_qdists;
             draft_probs = sel_probs;
         } else if greedy {
+            if spec_prof { ph.push(("select", std::time::Instant::now())); }
             let tail = self.tail();
             let am = tail.gpu.get::<i32>(&tail.amax, 0, k_eff)?;
             let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
@@ -3831,6 +3840,7 @@ impl<'a> GpuModel<'a> {
                 q_dists.push(q_i);
             }
         }
+        if spec_prof { ph.push(("select", std::time::Instant::now())); }
 
         static DRAFT_CONF: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
         let draft_conf = *DRAFT_CONF.get_or_init(|| {
@@ -3851,6 +3861,7 @@ impl<'a> GpuModel<'a> {
             toks.truncate(keep + 1);
             k_eff = keep;
         }
+        if spec_prof { ph.push(("prune", std::time::Instant::now())); }
         let (n, next) = if greedy {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -3867,9 +3878,20 @@ impl<'a> GpuModel<'a> {
 
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
+        if spec_prof { ph.push(("verify", std::time::Instant::now())); }
         self.rollback(start, n + 1)?;
+        if spec_prof {
+            ph.push(("commit", std::time::Instant::now()));
+            let mut acc = String::new();
+            for w in ph.windows(2) {
+                let seg = (w[1].1 - w[0].1).as_secs_f64() * 1e3;
+                acc += &format!(" {}={:.2}ms", w[0].0, seg);
+            }
+            let total = ph.last().unwrap().1;
+            crate::say!("spec_prof{}  total={:.2}ms k={k_eff} n={n}", acc, (std::time::Instant::now() - total).as_secs_f64() * 1e3);
+        }
         if ov.is_none()
-            && let Some(df) = &self.tail().dflash
+        && let Some(df) = &self.tail().dflash
         {
             let cur = df.cur_block.get().min(df.cfg.block_size);  // not clamp(8, ..): a block size under 8 would panic
             if cur <= 8 {
