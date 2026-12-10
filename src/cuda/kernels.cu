@@ -1353,19 +1353,19 @@ FTYPES(DEF_FGEMV)
         int kt = gridDim.y;                                                                                    \
         if (e < 0) return;                                                                                     \
         /* Register-only dedup, deterministic: expert e appears m times in ids. The first occurrence's block  */  \
-        /* computes every slot that chose e (m <= 4, one weight read); duplicate blocks return. When m > 4   */  \
-        /* the four-entry group cannot cover it and every block keeps its own slot: no output is dropped.    */  \
-        int nm, tok[4], yslot[4];                                                                              \
+        /* computes every slot that chose e (m <= 8, one weight read); duplicate blocks return. When m > 8   */  \
+        /* the eight-entry group cannot cover it and every block keeps its own slot: no output is dropped.    */  \
+        int nm, tok[8], yslot[8];                                                                              \
         if (kt > 256) { nm = 1; tok[0] = k / xg; yslot[0] = k; }                                               \
         else {                                                                                                 \
             int m = 0, first = 1;                                                                              \
             for (int j = 0; j < kt; j++) if (ids[j] == e) m++;                                                 \
             for (int j = 0; j < k; j++) if (ids[j] == e) { first = 0; break; }                                \
-            if (m > 4) { nm = 1; tok[0] = k / xg; yslot[0] = k; }                                              \
+            if (m > 8) { nm = 1; tok[0] = k / xg; yslot[0] = k; }                                              \
             else if (!first) return;                                                                           \
             else {                                                                                            \
                 nm = 0;                                                                                       \
-                for (int j = 0; j < kt && nm < 4; j++) if (ids[j] == e) { tok[nm] = j / xg; yslot[nm] = j; nm++; } \
+                for (int j = 0; j < kt && nm < 8; j++) if (ids[j] == e) { tok[nm] = j / xg; yslot[nm] = j; nm++; } \
             }                                                                                                  \
         }                                                                                                      \
         QS<T>::load();                                                                                          \
@@ -1381,7 +1381,11 @@ FTYPES(DEF_FGEMV)
             if (nm == 1) gemv_row_q<T, SBB, P, QS<T>>(we + row * rb, xs + (size_t)tok[0] * cols, xd + tok[0] * (cols >> 5), yg + (size_t)yslot[0] * rows, row, cols); \
             else if (nm == 2) gemv_row_qg<T, SBB, P, 2>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows);      \
             else if (nm == 3) gemv_row_qg<T, SBB, P, 3>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows);      \
-            else gemv_row_qg<T, SBB, P, 4>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows);                 \
+            else if (nm == 4) gemv_row_qg<T, SBB, P, 4>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows); \
+            else if (nm == 5) gemv_row_qg<T, SBB, P, 5>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows); \
+            else if (nm == 6) gemv_row_qg<T, SBB, P, 6>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows); \
+            else if (nm == 7) gemv_row_qg<T, SBB, P, 7>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows); \
+            else gemv_row_qg<T, SBB, P, 8>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows);                 \
         }                                                                                                       \
     }
 ITYPES(DEF_IGEMV)
