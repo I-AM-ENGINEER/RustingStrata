@@ -1386,6 +1386,70 @@ FTYPES(DEF_FGEMV)
     }
 ITYPES(DEF_IGEMV)
 
+// gemvnR (STRATA_GEMV8): the drafter's decode GEMM in the fork's gemm4_kernel shape — R output rows a warp
+// and all NT (= 8 here) tokens' columns a pass — so one weight-block decode feeds R * NT outputs and the
+// weights' bytes per output fall R-fold (the fork's reading: 432 GB/s against our 274). x comes from the
+// quant_xq batch (token t's int8 row at xq + t*cols, scales at xdo + t*(cols/32) floats on); the f32
+// accumulation stays per (row, token) super-block as gemv_row_qn takes them, but a weight block now serves
+// NT tokens so the per-token sum order differs from the one-row path — NOT bit-identical (rounding only),
+// draft path only, where the target's verify is lossless. Gated STRATA_GEMV8, default off.
+// grid (ceil(rows / R / warps-per-block),), block 256.
+template <int T, int SBB, bool P, int R, int NT>
+__device__ __forceinline__ void gemvnR_dev(const u8* w, const signed char* xq, long long xdo, float* y, long long ys,
+                                             int rows, int cols, float sc) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int nw = blockDim.x >> 5;
+    int r0 = blockIdx.x * nw * R + warp * R, nr = min(R, rows - r0);
+    if (nr <= 0) return;
+    const signed char* qs = xq;
+    const float* xd = (const float*)(xq + xdo);
+    int nsb = (cols >> 8) + ((P && (cols & 255)) ? 1 : 0);
+    float acc[R][NT] = {};
+    for (int s = 0; s < nsb; s++) {
+        if (P && s == (cols >> 8) && (cols & 255) <= lane * 8) break;
+        float dx[NT];
+#pragma unroll
+        for (int t = 0; t < NT; t++) dx[t] = xd[(size_t)t * (cols >> 5) + s * 8 + (lane >> 2)];
+        int lo[R], hi[R]; float d[R], m[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            m[r] = 0.0f;
+            QI<T>::get(w + (size_t)(r0 + r) * ROWB(cols, SBB) + (size_t)s * SBB, lane, lo[r], hi[r], d[r], m[r]);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            int2 xv = *(const int2*)(qs + (size_t)t * cols + s * 256 + lane * 8);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                if (r >= nr) break;
+                acc[r][t] += d[r] * dx[t] * (float)__dp4a(lo[r], xv.x, __dp4a(hi[r], xv.y, 0));
+                if (QI<T>::MIN) acc[r][t] -= m[r] * dx[t] * (float)__dp4a(0x01010101, xv.x, __dp4a(0x01010101, xv.y, 0));
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (r >= nr) break;
+            float a = warp_sum(acc[r][t]);
+            if (lane == 0) y[(size_t)t * ys + r0 + r] = a * sc;
+        }
+    }
+}
+
+// The __global__ entry: the body is a __device__ function (a __global__ may not call one).
+template <int T, int SBB, bool P, int R, int NT>
+__global__ void __launch_bounds__(256) gemvnR(const u8* w, const signed char* xq, long long xdo, float* y, long long ys,
+                                             int rows, int cols, float sc) {
+    gemvnR_dev<T, SBB, P, R, NT>(w, xq, xdo, y, ys, rows, cols, sc);
+}
+
+// gemvnR for the drafter's Q8_0 stack (STRATA_GEMV8): R rows a warp, 8 tokens a pass; STRATA_GEMV8=8 takes R 8.
+#define DEF_GEMVNR(T, NAME, SBB, R)     extern "C" __global__ void __launch_bounds__(256) gemvnR##R##_##NAME(const u8* w, const signed char* xq, long long xdo, float* y, long long ys,                                               int rows, int cols, float sc) {         gemvnR_dev<T, SBB, true, R, 8>(w, xq, xdo, y, ys, rows, cols, sc);     }
+DEF_GEMVNR(8, q8_0, 272, 4)
+DEF_GEMVNR(8, q8_0, 272, 8)
+
 // gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
 // A given xq has its scales xdo bytes after it (a 4-row part of a larger quantized batch keeps that batch's layout).
 // grid.z = 2 also runs a second matrix of rows2 <= rows rows at byte offset w2 into output at byte offset y2, whose

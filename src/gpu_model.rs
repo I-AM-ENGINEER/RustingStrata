@@ -3550,6 +3550,31 @@ impl<'a> GpuModel<'a> {
             Ok(df.h2.addr())
         };
 
+        // STRATA_DF2_PROF (with STRATA_HIP_GRAPH=0): sync-and-time each drafter kernel group, diagnostic only —
+        // the barriers change the round's wall time, never its numerics.
+        let df2_prof = std::env::var_os("STRATA_DF2_PROF").is_some();
+        let now = |n: &str| -> Option<std::time::Instant> {
+            if !df2_prof { return None; }
+            let _ = g.sync();
+            crate::say!("df2_begin {n}");
+            Some(std::time::Instant::now())
+        };
+        let el = |n: &str, t: Option<std::time::Instant>| {
+            if let Some(t) = t {
+                let _ = g.sync();
+                crate::say!("df2_prof {}={:.3}ms", n, t.elapsed().as_secs_f64() * 1e3);
+            }
+        };
+
+        // STRATA_GEMV8: the drafter's Q8_0 GEMVs run the multi-row, multi-token kernel instead (one weight read
+        // feeds 4 rows x nt tokens). Not bit-identical to gemvq (the per-token sum order changes); the draft's
+        // proposals differ in ULP noise at worst, and the target verify stays lossless. Off by default.
+        let use8 = std::env::var("STRATA_GEMV8").map(|v| v != "0").unwrap_or(false);
+        let gemv8 = |w: &GpuTensor, xq: u64, nt: usize, y: u64, ys: usize| -> anyhow::Result<bool> {
+            if !use8 { return Ok(false); }
+            g.gemvq8(w, xq, nt, y, ys)
+        };
+
         for dl in &df.layers {
             if use_gemm {
                 g.rms_norm_q(df.x.addr(), ne, dl.attn_norm.ptr, df.h.addr(), ne, ne, b_len, eps, 0, res)?;
@@ -3561,21 +3586,34 @@ impl<'a> GpuModel<'a> {
                     g.gemm_dense(&dl.v, b_len, q_in, ne, df.v_ctx.addr(), kv, crate::backend::SAME_X)
                 })?;
             } else {
+                let t = now("norm");
                 g.rms_norm_q(df.x.addr(), ne, dl.attn_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, res)?;
+                el("norm", t);
                 res = 0;
+                let t = now("conv_prep_attn");
                 let q_in = conv_prepare(dl.attn_conv.as_ref(), df.h.addr(), false, true)?;
-                g.batch(&mut || {
-                    g.gemvq(&dl.q, q_in, ne, hq, df.q.addr(), nh * hd, b_len)?;
-                    g.gemvq2(&dl.k, &dl.v, q_in, ne, hq, df.k_ctx.addr(), df.v_ctx.addr(), b_len)
-                })?;
+                el("conv_prep_attn", t);
+                let t = now("qkv");
+                if gemv8(&dl.q, hq, b_len, df.q.addr(), nh * hd)? {
+                    // k/v are small (kv rows): the pair launch beats two gemvnR grids, keep gemvq2.
+                    g.gemvq2(&dl.k, &dl.v, q_in, ne, hq, df.k_ctx.addr(), df.v_ctx.addr(), b_len)?;
+                } else {
+                    g.batch(&mut || {
+                        g.gemvq(&dl.q, q_in, ne, hq, df.q.addr(), nh * hd, b_len)?;
+                        g.gemvq2(&dl.k, &dl.v, q_in, ne, hq, df.k_ctx.addr(), df.v_ctx.addr(), b_len)
+                    })?;
+                }
+                el("qkv", t);
             }
 
+            let t = now("rope");
             g.rms_norm_rope_qk(
                 df.q.addr(), hd, dl.qn.ptr, df.q.addr(), b_len * nh, nh,
                 df.k_ctx.addr(), dl.kn.ptr, df.k.addr(), b_len * nkv, nkv,
                 hd, eps, dc.n_rot, swa_step, dc.rope_base,
                 df.v_ctx.addr(), dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
             )?;
+            el("rope", t);
 
             let (attn_step, attn_gq, win) = if std::env::var_os("STRATA_DFLASH_NONCAUSAL").is_some() || dc.hc_mixed {
                 (full_step, gq_full, if dl.is_swa { dc.sliding_window } else { 0 })
@@ -3586,11 +3624,13 @@ impl<'a> GpuModel<'a> {
             } else {
                 (full_step, gq_full, 0)
             };
+            let t = now("attn");
             g.attn_decode_q(
                 df.q.addr(), dl.kc[self.cur].addr(), dl.vc[self.cur].addr(), 0,
                 df.att.addr(), df.attp.addr(), attn_step, nh, nkv, hd,
                 scale, attn_gq, b_len, 0, 0, 0, 0, win,
             )?;
+            el("attn", t);
 
             if use_gemm && dl.o.cols % 64 == 0 {
                 let post_res = if dl.attn_conv.is_some() {
@@ -3616,20 +3656,39 @@ impl<'a> GpuModel<'a> {
                 }
             } else {
                 let attq = self.bufs["attq"].addr();
+                let t = now("o");
                 g.quant_xq(df.att.addr(), nh * hd, nh * hd, b_len, attq)?;
-                g.gemvq(&dl.o, df.att.addr(), nh * hd, attq, self.bufs["mix"].addr(), ne, b_len)?;
+                if !gemv8(&dl.o, attq, b_len, self.bufs["mix"].addr(), ne)? {
+                    g.gemvq(&dl.o, df.att.addr(), nh * hd, attq, self.bufs["mix"].addr(), ne, b_len)?;
+                }
                 let post_res = conv_finish(dl.attn_conv.as_ref(), self.bufs["mix"].addr())?;
+                el("o", t);
+                let t = now("post_norm");
                 g.rms_norm_q(df.x.addr(), ne, dl.post_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, post_res)?;
+                el("post_norm", t);
+                let t = now("conv_prep_mlp");
                 let m_in = conv_prepare(dl.mlp_conv.as_ref(), df.h.addr(), false, true)?;
-                g.batch(&mut || g.gemvq2(&dl.gate, &dl.up, m_in, ne, hq, df.ge.addr(), df.ue.addr(), b_len))?;
+                el("conv_prep_mlp", t);
+                let t = now("gateup");
+                if !(gemv8(&dl.gate, hq, b_len, df.ge.addr(), dc.n_ff)?
+                     && gemv8(&dl.up, hq, b_len, df.ue.addr(), dc.n_ff)?) {
+                    g.batch(&mut || g.gemvq2(&dl.gate, &dl.up, m_in, ne, hq, df.ge.addr(), df.ue.addr(), b_len))?;
+                }
+                el("gateup", t);
+                let t = now("swiglu");
                 let dq = if dl.down.ty.float_x() {
                     g.swiglu(df.ge.addr(), df.ue.addr(), b_len * dc.n_ff)?;
                     0
                 } else {
                     g.swiglu_q(df.ge.addr(), df.ue.addr(), dc.n_ff, b_len, self.bufs["ffq"].addr())?
                 };
-                g.gemvq(&dl.down, df.ge.addr(), dc.n_ff, dq, self.bufs["ye"].addr(), ne, b_len)?;
+                el("swiglu", t);
+                let t = now("down");
+                if !gemv8(&dl.down, dq, b_len, self.bufs["ye"].addr(), ne)? {
+                    g.gemvq(&dl.down, df.ge.addr(), dc.n_ff, dq, self.bufs["ye"].addr(), ne, b_len)?;
+                }
                 res = conv_finish(dl.mlp_conv.as_ref(), self.bufs["ye"].addr())?;
+                el("down", t);
             }
         }
 

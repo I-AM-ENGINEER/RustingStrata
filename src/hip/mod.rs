@@ -1793,6 +1793,16 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn gemvq8(&self, w: &GpuTensor, xq: u64, nt: usize, y: u64, y_stride: usize) -> anyhow::Result<bool> {
+        // The drafter's Q8_0 GEMM: whole 256-wide super-blocks only, and the xq batch the drafter quantized
+        // (rows then every row's scales, xdo = nt*cols, as quant_xq writes it).
+        if w.ty != GgmlType::Q8_0 || w.cols % 256 != 0 || nt == 0 || nt > 8 { return Ok(false); }
+        let r: usize = std::env::var("STRATA_GEMV8").map(|v| v == "8").unwrap_or(false).then_some(8).unwrap_or(4);  // rows a warp
+        let name = if r == 8 { "gemvnR8_q8_0" } else { "gemvnR4_q8_0" };
+        launch!(self, name, cfg((w.rows.div_ceil(r * 8) as u32, 1), 256, 0), w.ptr, xq, (nt * w.cols) as i64, y, y_stride as i64, w.rows as i32, w.cols as i32, w.scale);
+        Ok(true)
+    }
+
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                       scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }

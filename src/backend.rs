@@ -645,6 +645,11 @@ pub trait Backend: Send {
     fn dflash2_conv_q(&self, x: u64, dyn_w: u64, base: u64, out: u64, _xq: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
         self.dflash2_conv(x, dyn_w, base, out, h, gs, k, t, part)
     }
+    /// The drafter's Q8_0 decode GEMM: 4 rows a warp, `nt` tokens (up to 8) a pass, one weight read feeding
+    /// 4*nt outputs (STRATA_GEMV8). False where the backend lacks the kernel; the caller falls back to `gemvq`.
+    /// Not bit-identical to `gemvq` (a weight block now sums its tokens together); draft path only — the
+    /// target's verify is lossless.
+    fn gemvq8(&self, _w: &GpuTensor, _xq: u64, _nt: usize, _y: u64, _y_stride: usize) -> anyhow::Result<bool> { Ok(false) }
     /// `qg` 0: no output gate.
     fn attn_prefill(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, 0, 0, 0, 0)
