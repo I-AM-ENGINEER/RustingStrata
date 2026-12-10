@@ -868,7 +868,7 @@ fn deltanet_chunk_matches_steps() {
                 let mut snaps = vec![];
                 for (i, n) in steps {
                     gpu.deltanet(p(dy.addr(), ych, i), ds.addr(), p(db.addr(), nv, i), p(dg.addr(), nv, i), 0, 0,
-                                 p(o.addr(), nv * dv, i), nk, nv, ilv, dk, dv, 0.5, n, ych, snap.addr(), ns).unwrap();
+                                 p(o.addr(), nv * dv, i), nk, nv, ilv, dk, dv, 0.5, n, ych, snap.addr(), ns, true).unwrap();
                     if !chunk && i < ns { snaps.extend(down::<f32>(gpu, &ds)); }
                 }
                 if chunk { snaps = down::<f32>(gpu, &snap); }
@@ -925,7 +925,7 @@ fn deltanet_gates_match_ssm_gates() {
                 gpu.ssm_gates(db.addr(), dg.addr(), ddt.addr(), da.addr(), t * nv, nv).unwrap();
                 (0, 0)
             };
-            gpu.deltanet(dy.addr(), ds.addr(), db.addr(), dg.addr(), pb, pa, o.addr(), nk, nv, true, dk, dv, 0.5, t, ych, 0, 0).unwrap();
+            gpu.deltanet(dy.addr(), ds.addr(), db.addr(), dg.addr(), pb, pa, o.addr(), nk, nv, true, dk, dv, 0.5, t, ych, 0, 0, true).unwrap();
             (bits(&down::<f32>(gpu, &o)), bits(&down::<f32>(gpu, &ds)))
         };
         assert!(run(true) == run(false), "{bk}: deltanet gates differ from ssm_gates");
@@ -949,7 +949,7 @@ fn conv_seq_matches_steps() {
             let (y1, y2) = (gpu.zeros::<f32>(t * ch).unwrap(), gpu.zeros::<f32>(t * ch).unwrap());
             let ns = 3;
             let snap = gpu.zeros::<f32>(ns * (kw - 1) * ch).unwrap();
-            gpu.conv_seq(dx.addr(), s1.addr(), dw.addr(), y1.addr(), ch, kw, t, snap.addr(), ns).unwrap();
+            gpu.conv_seq(dx.addr(), s1.addr(), dw.addr(), y1.addr(), ch, kw, t, snap.addr(), ns, true).unwrap();
             let d = |a: &rusting_strata::backend::Buf| down::<f32>(gpu, a);
             let mut snaps = vec![];
             for i in 0..t {

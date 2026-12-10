@@ -609,14 +609,18 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 
 /// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
 /// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in. Pure so a CPU test can pin
-/// both lists (394 / 325 names). `dp4a` adds the `gemmi_*`/`gemmis_*` names without `gemmd_*` (the TU11x and HIP
+/// both lists (640 / 568 names). `dp4a` adds the `gemmi_*`/`gemmis_*` names without `gemmd_*` (the TU11x and HIP
 /// backends, which run the int8 GEMM on the integer dot rather than tensor cores).
 pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
     let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
     let int8_d = move |&&t: &&GgmlType| sm80 && !t.float_x();
     KERNELS.iter().map(|s| s.to_string())
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
-        .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
+        // `moe_gemv_g_*` is only ever emitted for the quantized types (`ITYPES(DEF_IGEMV)`); the float-input types
+        // fall back to `moe_gemv_*` in the launcher, and a name absent from the ELF segfaults hipModuleGetFunction.
+        .chain(QTYPES.iter().filter(|t| !t.float_x()).map(|&t| kname("moe_gemv_g", t)))
+        .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p"))
+            .chain(QTYPES.iter().filter(|t| !t.float_x()).map(|&t| kname("moe_gemv_g", t) + "_p")))
         .chain(QTYPES.iter().filter(|t| !t.float_x()).flat_map(|&t| [kname("gemvr", t), kname("gemvr", t) + "_p"]))
         .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
@@ -1849,6 +1853,23 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn moe_gemv_g(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
+        if std::env::var_os("STRATA_MOE_GROUP").is_some_and(|v| v == "0") || Self::float_ty(ty) || xq == 0 || k <= xg || k % xg != 0 || k > 256 {
+            return self.moe_gemv(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq);
+        }
+        let (ncols, kn) = Self::gemv_cols("moe_gemv_g", ty, cols)?;
+        let (mut c, mut rpw) = Self::gemv_cfg(ty, rows, cols, k);
+        if rpw == 1 && !Self::float_ty(ty) {
+            rpw = 2;
+            c.grid_dim.0 = rows.div_ceil(2 * (Self::gemv_block(k) as usize / 32)) as u32;
+        }
+        let (w2, y2) = pair.unwrap_or((0, 0));
+        c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
+        c.shared_mem_bytes = 0;
+        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
+        Ok(())
+    }
+
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
         let (mut c, _) = Self::gemv_cfg(ty, rows, cols, k);
@@ -2747,12 +2768,12 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 469 names today (sm_80), 397 on sm_70.
+    /// them out. 640 names today (sm_80), 568 on sm_70.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 592);
-        assert_eq!(sm70.len(), 520);
+        assert_eq!(sm80.len(), 640);
+        assert_eq!(sm70.len(), 568);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2765,7 +2786,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 568);
+        assert_eq!(tu11x.len(), 616);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

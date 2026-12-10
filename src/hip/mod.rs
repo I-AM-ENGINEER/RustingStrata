@@ -484,19 +484,26 @@ impl Gpu {
         // matrix cores misbehave). Read once: the same value compiles the kernels and picks the WMMA-only launches.
         let hip_wmma = std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true);
         let src = source(kv_k_mode, kv_v_mode, hip_wmma);
+        let load_dbg = std::env::var_os("STRATA_LOAD_DEBUG").is_some();
+        if load_dbg { crate::say!("load_debug: source {} bytes, key {:016x}", src.len(), cache_key(&src, &arch, &tag)); }
         let obj = compile_cached(rtc, &src, &arch, &tag)?;
+        if load_dbg { crate::say!("load_debug: obj {} bytes", obj.len()); }
         let mut stream: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
         let mut side: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut side, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(side)")?;
         let marks = (0..MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
         let mut module: ffi::Module = std::ptr::null_mut();
+        if load_dbg { crate::say!("load_debug: module_load..."); }
         hip.check(unsafe { (hip.module_load)(&mut module, obj.as_ptr().cast()) }, "hipModuleLoadData")?;
+        if load_dbg { crate::say!("load_debug: module loaded, names {}", kernel_names().len()); }
         let mut fns = HashMap::new();
         for name in kernel_names() {
+            if load_dbg && name.starts_with("moe_gemv") { crate::say!("load_debug: lookup {name}"); }
             let c = std::ffi::CString::new(name.clone())?;
             let mut f: ffi::Func = std::ptr::null_mut();
             hip.check(unsafe { (hip.function)(&mut f, module, c.as_ptr()) }, &format!("hipModuleGetFunction({name})"))?;
+            if load_dbg && name.starts_with("moe_gemv") { crate::say!("load_debug: got {name}"); }
             // The kernels ask for up to 49 KiB of dynamic shared memory, more than HIP allows by default. The ceiling
             // is the device's opt-in minus what the kernel already uses statically, which the runtime only checks
             // here, so an over-ask is halved instead of failing the backend.
@@ -513,16 +520,21 @@ impl Gpu {
             }
             fns.insert(name, f);
         }
+        if load_dbg { crate::say!("load_debug: fns {} loaded", fns.len()); }
         // argmax_part writes an int2 (8 bytes) per partial: AMAX_PARTS per row, up to 64 rows.
         let am_buf = alloc_raw(&hip, 64 * AMAX_PARTS * 8)?;
+        if load_dbg { crate::say!("load_debug: am_buf ok"); }
         // Pinned ring for large host-to-device copies.
         let mut host: *mut c_void = std::ptr::null_mut();
         hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
+        if load_dbg { crate::say!("load_debug: ring ok"); }
         let mut dev: *mut c_void = std::ptr::null_mut();
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new(), free: Vec::new() };
         let pci = hip.pci_bus_id(device as i32);
+        if load_dbg { crate::say!("load_debug: pci ok"); }
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
+        if load_dbg { crate::say!("load_debug: sms ok"); }
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
         let q8 = alloc_raw(&hip, 1)?;
@@ -1394,6 +1406,24 @@ impl Backend for Gpu {
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
         if xq != 0 { c.shared_mem_bytes = 0; }
+        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
+        Ok(())
+    }
+
+    fn moe_gemv_g(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize,
+                xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
+        if std::env::var_os("STRATA_MOE_GROUP").is_some_and(|v| v == "0") || Self::float_ty(ty) || xq == 0 || k <= xg || k % xg != 0 || k > 256 {
+            return self.moe_gemv(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq);
+        }
+        let (ncols, kn) = Self::gemv_cols("moe_gemv_g", ty, cols)?;
+        let (mut c, mut rpw) = self.gemv_cfg(ty, rows, cols, k);
+        if rpw == 1 && !Self::float_ty(ty) {
+            rpw = 2;
+            c.grid_dim.0 = rows.div_ceil(2 * (Self::gemv_block(k) as usize / 32)) as u32;
+        }
+        let (w2, y2) = pair.unwrap_or((0, 0));
+        c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
+        c.shared_mem_bytes = 0;
         launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
         Ok(())
     }

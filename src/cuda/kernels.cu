@@ -1155,6 +1155,35 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     }
 }
 
+// gemv_row_q for grouped entries: qs/xd are the xq-batch layout (token t at qs + t*cols, scales xd + t*(cols/32));
+// tok[u] names the token of entry u, yslot[u] its output row block. One weight decode feeds NM entries.
+template <int T, int SBB, bool P, int NM>
+__device__ __forceinline__ void gemv_row_qg(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y,
+                                            const int* tok, const int* yslot, int row, int cols, int rows) {
+    int lane = threadIdx.x & 31;
+    float acc[NM] = {};
+    auto sb = [&](int s) {
+        int lo, hi; float d, m = 0.0f;
+        QI<T>::get(w + (size_t)s * SBB, lane, lo, hi, d, m);
+#pragma unroll
+        for (int u = 0; u < NM; u++) {
+            int t = tok[u];
+            int2 xq = *(const int2*)(qs + t * cols + s * 256 + lane * 8);
+            float dx = xd[t * (cols >> 5) + s * 8 + (lane >> 2)];
+            acc[u] += d * dx * (float)__dp4a(lo, xq.x, __dp4a(hi, xq.y, 0));
+            if (QI<T>::MIN) acc[u] -= m * dx * (float)__dp4a(0x01010101, xq.x, __dp4a(0x01010101, xq.y, 0));
+        }
+    };
+#pragma unroll 4
+    for (int s = 0; s < cols >> 8; s++) sb(s);
+    if (P && (cols & 255) > lane * 8) sb(cols >> 8);
+#pragma unroll
+    for (int u = 0; u < NM; u++) {
+        float a = warp_sum(acc[u]);
+        if (lane == 0) y[(size_t)yslot[u] * rows + row] = a;
+    }
+}
+
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
@@ -1316,6 +1345,44 @@ FTYPES(DEF_FGEMV)
             for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
         }                                                                                                       \
         for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(we + row * rb, xs, xd, yk, row, cols);       \
+    }                                                                                                           \
+        extern "C" __global__ void moe_gemv_g_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
+                                               int x_stride, int xg, float* y, int rows, int cols, int rpw,      \
+                                               long long w2, long long y2, const signed char* xq) {            \
+        int k = blockIdx.y, e = ids[k];                                                                        \
+        int kt = gridDim.y;                                                                                    \
+        if (e < 0) return;                                                                                     \
+        /* Register-only dedup, deterministic: expert e appears m times in ids. The first occurrence's block  */  \
+        /* computes every slot that chose e (m <= 4, one weight read); duplicate blocks return. When m > 4   */  \
+        /* the four-entry group cannot cover it and every block keeps its own slot: no output is dropped.    */  \
+        int nm, tok[4], yslot[4];                                                                              \
+        if (kt > 256) { nm = 1; tok[0] = k / xg; yslot[0] = k; }                                               \
+        else {                                                                                                 \
+            int m = 0, first = 1;                                                                              \
+            for (int j = 0; j < kt; j++) if (ids[j] == e) m++;                                                 \
+            for (int j = 0; j < k; j++) if (ids[j] == e) { first = 0; break; }                                \
+            if (m > 4) { nm = 1; tok[0] = k / xg; yslot[0] = k; }                                              \
+            else if (!first) return;                                                                           \
+            else {                                                                                            \
+                nm = 0;                                                                                       \
+                for (int j = 0; j < kt && nm < 4; j++) if (ids[j] == e) { tok[nm] = j / xg; yslot[nm] = j; nm++; } \
+            }                                                                                                  \
+        }                                                                                                      \
+        QS<T>::load();                                                                                          \
+        const signed char* xs = xq;                                                                             \
+        const float* xd = (const float*)(xq + (size_t)kt / xg * cols);                                          \
+        if (QS<T>::SH) __syncthreads();                                                                         \
+        const u8* we = w + e * stride + blockIdx.z * w2;                                                         \
+        float* yg = (float*)((char*)y + blockIdx.z * y2);                                                        \
+        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                       \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                   \
+        size_t rb = ROWB(cols, SBB);                                                                            \
+        for (; row < r1; row += nw) {                                                                           \
+            if (nm == 1) gemv_row_q<T, SBB, P, QS<T>>(we + row * rb, xs + (size_t)tok[0] * cols, xd + tok[0] * (cols >> 5), yg + (size_t)yslot[0] * rows, row, cols); \
+            else if (nm == 2) gemv_row_qg<T, SBB, P, 2>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows);      \
+            else if (nm == 3) gemv_row_qg<T, SBB, P, 3>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows);      \
+            else gemv_row_qg<T, SBB, P, 4>(we + row * rb, xs, xd, yg, tok, yslot, row, cols, rows);                 \
+        }                                                                                                       \
     }
 ITYPES(DEF_IGEMV)
 
