@@ -729,6 +729,18 @@ impl Gpu {
                   pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
         // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
+        // STRATA_GEMVQ_WIDE (default on): a pre-quantized x batch of 5..16 rows runs in one gemvn launch — the
+        // weights read once, not once per 4-row part (each row still sums in its own order, bit for bit).
+        // Pairs (z = 2) stay chunked unless STRATA_GEMVQ_WIDE_PAIR names them: the wide pair diverged on the
+        // engine (60.2 tok/s, accept 55%, text off) while every isolated stand went clean.
+        if nt > 4 && nt <= 16 && xq != 0 && (z == 1 || std::env::var_os("STRATA_GEMVQ_WIDE_PAIR").is_some())
+            && std::env::var("STRATA_GEMVQ_WIDE").map(|v| v != "0").unwrap_or(true) {
+            if std::env::var_os("STRATA_GEMVQ_WIDE_DEBUG").is_some() {
+                crate::say!("wide_debug rows={} cols={} nt={} ys={} z={} pair=({},{},{},{}) xs={}",
+                             w.rows, w.cols, nt, y_stride, z, pair.0, pair.1, pair.2, pair.3, x_stride);
+            }
+            return self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z);
+        }
         if nt > 4 {
             for t0 in (0..nt).step_by(4) {
                 let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * y_stride) as u64);

@@ -1155,6 +1155,37 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     }
 }
 
+// gemv_row_qn over a wider window: a verify batch larger than 4 rows (a dflash2 round with mtp 8 drafts: 9)
+// reads the weights once, not once per 4-row part. ntr is the runtime row count; t >= ntr reads nothing (the
+// xq batch holds ntr rows only). Each row sums in gemv_row_qn's order, so the result is that bit for bit.
+template <int T, int SBB, bool P, int NT>
+__device__ __forceinline__ void gemv_row_qw(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int ys,
+                                            int row, int cols, int ntr, float sc) {
+    int lane = threadIdx.x & 31;
+    float acc[NT] = {};
+    auto sb = [&](int s) {
+        int lo, hi; float d, m = 0.0f;
+        QI<T>::get(w + (size_t)s * SBB, lane, lo, hi, d, m);
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            if (t >= ntr) break;
+            int2 xq = *(const int2*)(qs + (size_t)t * cols + s * 256 + lane * 8);
+            float dx = xd[(size_t)t * (cols >> 5) + s * 8 + (lane >> 2)];
+            acc[t] += d * dx * (float)__dp4a(lo, xq.x, __dp4a(hi, xq.y, 0));
+            if (QI<T>::MIN) acc[t] -= m * dx * (float)__dp4a(0x01010101, xq.x, __dp4a(0x01010101, xq.y, 0));
+        }
+    };
+#pragma unroll 4
+    for (int s = 0; s < cols >> 8; s++) sb(s);
+    if (P && (cols & 255) > lane * 8) sb(cols >> 8);
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        if (t >= ntr) break;
+        float a = warp_sum(acc[t]);
+        if (lane == 0) y[(size_t)t * ys + row] = a * sc;
+    }
+}
+
 // gemv_row_q for grouped entries: qs/xd are the xq-batch layout (token t at qs + t*cols, scales xd + t*(cols/32));
 // tok[u] names the token of entry u, yslot[u] its output row block. One weight decode feeds NM entries.
 template <int T, int SBB, bool P, int NM>
@@ -1477,6 +1508,8 @@ DEF_GEMVNR(8, q8_0, 272, 8)
             if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                           \
             else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc);                      \
             else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc);                      \
+            else if (xq && nt <= 8) gemv_row_qw<T, SBB, P, 8>(wr, xs, xd, y, ys, row, cols, nt, sc);            \
+            else if (xq && nt <= 16) gemv_row_qw<T, SBB, P, 16>(wr, xs, xd, y, ys, row, cols, nt, sc);           \
             else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc);                                   \
         }                                                                                                       \
     }
