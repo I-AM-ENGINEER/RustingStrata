@@ -3287,8 +3287,13 @@ impl<'a> GpuModel<'a> {
             if pend != 0 { g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?; }
             Ok(())
         };
+        // STRATA_VK2_PROF (with STRATA_HIP_GRAPH=0): sync-and-time each layer group by kind, diagnostic only —
+        // the barriers change the wall time, never the numerics.
+        let vk2 = std::env::var_os("STRATA_VK2_PROF").is_some();
+        let (mut t_attn, mut t_delta, mut n_attn, mut n_delta) = (0f64, 0f64, 0u32, 0u32);
         for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
             let il = self.first + i;
+            let t0 = vk2.then(|| { let _ = g.sync(); std::time::Instant::now() });
             if from != Some(il) {
                 if let Some(eg) = self.mtp.as_ref().and_then(|h| h.eagle.as_ref()) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
@@ -3303,6 +3308,15 @@ impl<'a> GpuModel<'a> {
                 }
             }
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
+            if let Some(t0) = t0 {
+                let _ = g.sync();
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                let kind = match &l.mixer {
+                    Mixer::Attn { .. } => { t_attn += ms; n_attn += 1; "attn" }
+                    Mixer::Delta { .. } => { t_delta += ms; n_delta += 1; "delta" }
+                };
+                crate::say!("vk2_prof il={il} {kind}={ms:.3}ms nt={nt}");
+            }
             if let Some(df) = &self.dflash {
                 if !df.cfg.hc_mixed {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
@@ -3328,6 +3342,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         flush()?;
+        if vk2 { crate::say!("vk2_prof total attn={t_attn:.1}ms ({n_attn} layers) delta={t_delta:.1}ms ({n_delta} layers) nt={nt}"); }
         if self.next.is_some() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
         let out_w = self.output.as_ref().unwrap();
         // A dense rotated file's head reads the rotated h ("hr", quantized into "hq").
