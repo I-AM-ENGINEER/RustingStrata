@@ -1151,7 +1151,10 @@ impl Gpu {
         // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
         // STRATA_GEMVQ_WIDE (default on): a pre-quantized x batch of 5..16 rows runs in one gemvn launch — the
         // weights read once, not once per 4-row part (each row still sums in its own order, bit for bit).
-        if nt > 4 && nt <= 16 && xq != 0 && std::env::var("STRATA_GEMVQ_WIDE").map(|v| v != "0").unwrap_or(true) {
+        // Quantized types only (gemvn_f32 dispatches 1..4); pairs stay chunked - the wide pair diverged on the
+        // engine while every isolated stand went clean (STRATA_GEMVQ_WIDE_PAIR names them).
+        if nt > 4 && nt <= 16 && xq != 0 && !Self::float_ty(w.ty) && z == 1
+            && std::env::var("STRATA_GEMVQ_WIDE").map(|v| v != "0").unwrap_or(true) {
             return self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z);
         }
         if nt > 4 {

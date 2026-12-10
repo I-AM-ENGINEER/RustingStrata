@@ -731,15 +731,21 @@ impl Gpu {
         // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
         // STRATA_GEMVQ_WIDE (default on): a pre-quantized x batch of 5..16 rows runs in one gemvn launch — the
         // weights read once, not once per 4-row part (each row still sums in its own order, bit for bit).
+        // Quantized types only: gemvn_f32 dispatches 1..4 tokens only, so a float pair routed through here would
+        // write just ONE token of its window (the router of the Qwen4 MoE is F32 - the trace caught it).
         // Pairs (z = 2) stay chunked unless STRATA_GEMVQ_WIDE_PAIR names them: the wide pair diverged on the
-        // engine (60.2 tok/s, accept 55%, text off) while every isolated stand went clean.
-        if nt > 4 && nt <= 16 && xq != 0 && (z == 1 || std::env::var_os("STRATA_GEMVQ_WIDE_PAIR").is_some())
+        // engine while every isolated stand went clean.
+        if nt > 4 && nt <= 16 && xq != 0 && !Self::float_ty(w.ty) && (z == 1 || std::env::var_os("STRATA_GEMVQ_WIDE_PAIR").is_some())
             && std::env::var("STRATA_GEMVQ_WIDE").map(|v| v != "0").unwrap_or(true) {
             if std::env::var_os("STRATA_GEMVQ_WIDE_DEBUG").is_some() {
                 crate::say!("wide_debug rows={} cols={} nt={} ys={} z={} pair=({},{},{},{}) xs={}",
                              w.rows, w.cols, nt, y_stride, z, pair.0, pair.1, pair.2, pair.3, x_stride);
             }
-            return self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z);
+            self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z)?;
+            if z == 2 && std::env::var_os("STRATA_GEMVQ_WIDE_TRACE").is_some() {
+                self.wide_trace("wide", w, y, y_stride, nt, pair);
+            }
+            return Ok(());
         }
         if nt > 4 {
             for t0 in (0..nt).step_by(4) {
@@ -749,9 +755,29 @@ impl Gpu {
                 let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
                 self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
             }
+            if z == 2 && std::env::var_os("STRATA_GEMVQ_WIDE_TRACE").is_some() {
+                self.wide_trace("chunk", w, y, y_stride, nt, pair);
+            }
             return Ok(());
         }
         self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z)
+    }
+
+    /// STRATA_GEMVQ_WIDE_TRACE: FNV-1a hash of a pair's both output regions, after the launch, diagnostic.
+    fn wide_trace(&self, tag: &str, w: &GpuTensor, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32)) {
+        let mut h = |label: &str, addr: u64, rows: usize| {
+            let n = nt * rows;
+            if n == 0 { return; }
+            let mut buf = vec![0f32; n];
+            // hipMemcpyD2H = 2 (ffi): one synchronous read of the pair's output region.
+            if unsafe { (self.hip.memcpy)(buf.as_mut_ptr() as *mut _, addr as *const _, (n * 4) as usize, 2) } != 0 { return; }
+            let mut f = 0xcbf29ce484222325u64;
+            for v in buf { f = (f ^ (v.to_bits() as u64)).wrapping_mul(0x100000001b3); }
+            crate::say!("wide_trace {tag} {label} rows={rows} nt={nt} w_rows={} w_cols={} y={:#x} h={f:016x}", w.rows, w.cols, addr);
+        };
+        let _ = self.wait();
+        h("a", y, y_stride);
+        h("b", (y as i64 + pair.1) as u64, pair.2 as usize);
     }
 
     /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
