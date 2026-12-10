@@ -4494,6 +4494,41 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
     out[(size_t)t * H + i] = acc;
 }
 
+// dflash2_conv + quant_xq in one launch (STRATA_DF2_CONVQ): the block covers H's 256-wide slice (one value
+// a thread), and after one barrier its first warp quantizes that whole slice the way quant_xq's block did —
+// lane l the 8 values at 8l of it — so the int8 row and the scales are bit-identical to the two-launch path
+// and the fp32 `out` write is unchanged. H % 256 == 0 (the launcher guards), so no thread exits before the
+// barrier and warp 0 runs its quant8 with all 32 lanes active, as the full-mask shuffles need.
+extern "C" __global__ void __launch_bounds__(256) dflash2_conv_q(const float* x, const float* dyn, const float* base, float* out,
+                                         signed char* xq, int H, int gs, int K, int T, int part) {
+    __shared__ __align__(16) float row[256];
+    int i0 = blockIdx.x * blockDim.x;
+    int i = i0 + threadIdx.x;
+    int t = blockIdx.y;
+    if (i >= H || t >= T) return;
+    int g = i / gs, G = H / gs;
+    float acc = 0.0f;
+    for (int off = 0; off < K; off++) {
+        if (t >= off) {
+            float k_val = base[((size_t)part * K + off) * H + i]
+                        + dyn[((size_t)(t * 2 + part) * K + off) * G + g];
+            acc = fmaf(k_val, x[(size_t)(t - off) * H + i], acc);
+        }
+    }
+    out[(size_t)t * H + i] = acc;
+    row[threadIdx.x] = acc;
+    __syncthreads();
+    // quant_xq's layout: token t's int8 row at xq + t*H, its scales at ((float*)(xq + T*H))[t * (H/32)].
+    signed char* qs = xq + (size_t)t * H;
+    float* xd = (float*)(xq + (size_t)T * H) + (size_t)t * (H / 32);
+    if (threadIdx.x < 32) {
+        int i8 = i0 + 8 * threadIdx.x;
+        const float* o = row + 8 * threadIdx.x;
+        float4 a = *(const float4*)(o), c = *(const float4*)(o + 4);
+        quant8(a, c, i8, qs, xd);
+    }
+}
+
 // grid = (value heads, dv / (8 * R)), block = 256. Each state row (dk floats, dk in 32/64/128/256) lives in the
 // registers of L = dk / 16 lanes, 16 floats each (float4 chunks s, s + L, ...), so a warp holds R = 32 / L rows and
 // row dot products reduce over L lanes. The warp scans the T tokens in order.

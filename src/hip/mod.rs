@@ -1786,6 +1786,13 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn dflash2_conv_q(&self, x: u64, dyn_w: u64, base: u64, out: u64, xq: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
+        // h a multiple of 256 keeps every warp on whole 32-blocks, as the fused quant path needs.
+        anyhow::ensure!(h % 256 == 0, "dflash2_conv_q: width {h} not a multiple of 256");
+        launch!(self, "dflash2_conv_q", cfg((h.div_ceil(256) as u32, t as u32), 256, 0), x, dyn_w, base, out, xq, h as i32, gs as i32, k as i32, t as i32, part as i32);
+        Ok(())
+    }
+
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                       scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }

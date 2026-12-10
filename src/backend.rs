@@ -641,6 +641,10 @@ pub trait Backend: Send {
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize, roll: bool) -> anyhow::Result<()>;
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
+    /// `dflash2_conv` that also quantizes `out` into `xq` the way `quant_xq` does (`out` itself unchanged).
+    fn dflash2_conv_q(&self, x: u64, dyn_w: u64, base: u64, out: u64, _xq: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
+        self.dflash2_conv(x, dyn_w, base, out, h, gs, k, t, part)
+    }
     /// `qg` 0: no output gate.
     fn attn_prefill(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, 0, 0, 0, 0)

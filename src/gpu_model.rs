@@ -3148,6 +3148,8 @@ impl<'a> GpuModel<'a> {
     /// Keep only the first `keep` tokens of the last `verify`, which started at position `start` (1 <= keep <= `k`):
     /// recurrent states come from the snapshots it wrote, KV entries past them are dropped by rewinding `pos`.
     pub fn rollback(&mut self, start: usize, keep: usize) -> anyhow::Result<()> {
+        let rb_prof = std::env::var_os("STRATA_SPEC_PROF").is_some();
+        let rb_t0 = rb_prof.then(std::time::Instant::now);
         // The PLE n-gram context goes back to the kept tokens. Its ring and the QSA ring are indexed by position
         // with more rows than a verify writes, so the rows a later token reads are still the kept ones.
         if self.ple_ring.is_some() {
@@ -3155,6 +3157,7 @@ impl<'a> GpuModel<'a> {
             let kept: Vec<u32> = self.ple_undo.1.iter().take(keep).copied().collect();
             for t in kept { self.m.ple_embed(&mut self.ple_prev, t); }
         }
+        if let Some(t0) = rb_t0 { crate::say!("rb_prof ple={:.2}ms keep={keep}", (std::time::Instant::now() - t0).as_secs_f64() * 1e3); }
         if let Some(df) = self.dflash.as_mut() {
             df.pend_ctx = keep;
         }
@@ -3200,7 +3203,9 @@ impl<'a> GpuModel<'a> {
             };
             if !self.lora_host {
                 let key = 0x2FC0_0000_0000_0000u64 | self.graph_tag | (keep as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24);
+                let t1 = rb_prof.then(std::time::Instant::now);
                 g.graph(key, &mut do_rollback)?;
+                if let Some(t1) = t1 { crate::say!("rb_prof gpu={:.2}ms keep={keep}", (std::time::Instant::now() - t1).as_secs_f64() * 1e3); }
             } else {
                 do_rollback()?;
             }
@@ -3529,8 +3534,14 @@ impl<'a> GpuModel<'a> {
                 if is_gemm { g.quant_xq(in_buf, ne, ne, b_len, hq)?; }
                 g.gemvq(&cv.proj, in_buf, ne, hq, df.conv_dyn.addr(), cv.proj.rows, b_len)?;
             }
-            g.dflash2_conv(in_buf, df.conv_dyn.addr(), cv.base.ptr, df.h2.addr(), ne, dc.conv_group_size, dc.conv_kernel_size, b_len, 0)?;
-            if quantize { g.quant_xq(df.h2.addr(), ne, ne, b_len, hq)?; }
+            // STRATA_DF2_CONVQ fuses the row quantization into the conv launch (bit-identical bytes).
+            let fused_q = quantize && std::env::var_os("STRATA_DF2_CONVQ").is_some_and(|v| v != "0") && ne % 256 == 0;
+            if fused_q {
+                g.dflash2_conv_q(in_buf, df.conv_dyn.addr(), cv.base.ptr, df.h2.addr(), hq, ne, dc.conv_group_size, dc.conv_kernel_size, b_len, 0)?;
+            } else {
+                g.dflash2_conv(in_buf, df.conv_dyn.addr(), cv.base.ptr, df.h2.addr(), ne, dc.conv_group_size, dc.conv_kernel_size, b_len, 0)?;
+                if quantize { g.quant_xq(df.h2.addr(), ne, ne, b_len, hq)?; }
+            }
             Ok(df.h2.addr())
         };
         let conv_finish = |conv: Option<&DFlashConv>, in_buf: u64| -> anyhow::Result<u64> {
